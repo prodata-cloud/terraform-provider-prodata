@@ -50,6 +50,7 @@ type Cluster struct {
 	Status                string // status.name — NEW|PROCESSING|SUCCESS|FAIL|DELETING|DELETED
 	KubeVersion           string // kuberVersion (NOT "kubernetes_version")
 	APIEndpoint           string
+	ClientVIP             string // clientVip — empty from a panel that does not report it
 	IsPublic              bool
 	IsHA                  bool
 	PodSubnet             string
@@ -220,6 +221,7 @@ type clusterDTO struct {
 	KuberVersion          string               `json:"kuberVersion"`
 	Name                  string               `json:"name"`
 	APIEndpoint           string               `json:"apiEndpoint"`
+	ClientVIP             string               `json:"clientVip"`
 	IsPublic              bool                 `json:"isPublic"`
 	SSHKeyEncoded         string               `json:"sshKeyEncoded"`
 	PrivateKeyEncoded     string               `json:"privateKeyEncoded"`
@@ -288,6 +290,7 @@ func (d *clusterDTO) toCluster() *Cluster {
 		Status:                d.Status.Name,
 		KubeVersion:           d.KuberVersion,
 		APIEndpoint:           d.APIEndpoint,
+		ClientVIP:             d.ClientVIP,
 		IsPublic:              d.IsPublic,
 		IsHA:                  d.IsHA,
 		PodSubnet:             d.PodSubnet,

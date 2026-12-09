@@ -47,6 +47,7 @@ type K8sClusterDataSourceModel struct {
 	NodeIPRange           types.String `tfsdk:"node_ip_range"`
 	MasterFlavorID        types.Int64  `tfsdk:"master_flavor_id"`
 	APIEndpoint           types.String `tfsdk:"api_endpoint"`
+	ClientVIP             types.String `tfsdk:"client_vip"`
 	KubeConfig            types.Object `tfsdk:"kube_config"`
 	SSHKeyEncoded         types.String `tfsdk:"ssh_key_encoded"`
 	PrivateKeyEncoded     types.String `tfsdk:"private_key_encoded"`
@@ -127,6 +128,13 @@ func (d *K8sClusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"api_endpoint": schema.StringAttribute{
 				MarkdownDescription: "Kubernetes API server endpoint. Null until the cluster reaches `SUCCESS`.",
 				Computed:            true,
+			},
+			"client_vip": schema.StringAttribute{
+				MarkdownDescription: "The address a private cluster's API is reached on from its client network: a virtual IP " +
+					"held by the control plane, the API server's certificate name, and so the cluster's endpoint. Null for a " +
+					"public cluster, for a private cluster built before it was introduced and not yet upgraded, while an " +
+					"upgrade that gives one is still rolling out, and from a platform that does not report it.",
+				Computed: true,
 			},
 			"kube_config": schema.SingleNestedAttribute{
 				MarkdownDescription: "Structured cluster credentials parsed from the kubeconfig, for wiring the " +
@@ -293,6 +301,7 @@ func (d *K8sClusterDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		data.MasterFlavorID = types.Int64Null()
 	}
 	data.APIEndpoint = tfutil.StringOrNull(cl.APIEndpoint)
+	data.ClientVIP = tfutil.StringOrNull(cl.ClientVIP)
 	if !credentialsExcluded(data.ExcludeCredentialsFromState) && cl.Kubeconfig == "" {
 		// Newer panels serve the kubeconfig only from their kubeconfig endpoint (Kubernetes
 		// WRITE access) and the SSH private key only at create time. A refusal leaves

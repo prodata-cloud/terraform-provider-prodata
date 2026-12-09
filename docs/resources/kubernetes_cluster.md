@@ -212,6 +212,7 @@ Here the cluster is created in the same configuration, so `cluster_id` is not kn
   - `token` (String) Bearer token, when the cluster uses token auth (empty otherwise).
   - `raw_config` (String) The full kubeconfig as plain YAML.
 - `api_endpoint` (String) Kubernetes API server endpoint.
+- `client_vip` (String) The address a private cluster's API is reached on from its client network: a virtual IP held by the control plane, the API server's certificate name, and so the cluster's endpoint. Null for a public cluster, for a private cluster built before it was introduced and not yet upgraded, while an upgrade that gives one is still rolling out, and from a platform that does not report it.
 - `ssh_key_encoded` (String) Base64-encoded SSH public key registered on the nodes. It is the public half, not a secret.
 - `private_key_encoded` (String, Sensitive) Base64-encoded SSH private key for the nodes. It exists only when the platform generated the key pair — `ssh_access_enabled` is `true` and `public_key` is not set — and is null when you supplied your own `public_key`. Always null when `exclude_credentials_from_state` is `true`.
 - `request_uuid` (String) Durable creation request UUID. Retained when the canonical ID has not yet been confirmed; available after interrupted or failed creation for exact recovery and cancellation. Existing correlated clusters discover it during import/refresh.

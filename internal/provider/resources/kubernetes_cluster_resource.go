@@ -69,6 +69,7 @@ type K8sClusterModel struct {
 
 	// Computed, server-owned.
 	APIEndpoint       types.String   `tfsdk:"api_endpoint"`
+	ClientVIP         types.String   `tfsdk:"client_vip"`
 	KubeConfig        types.Object   `tfsdk:"kube_config"`
 	SSHKeyEncoded     types.String   `tfsdk:"ssh_key_encoded"`
 	PrivateKeyEncoded types.String   `tfsdk:"private_key_encoded"`
@@ -482,6 +483,13 @@ func (r *K8sClusterResource) Schema(ctx context.Context, _ resource.SchemaReques
 				MarkdownDescription: "Kubernetes API server endpoint.",
 				Computed:            true,
 			},
+			"client_vip": schema.StringAttribute{
+				MarkdownDescription: "The address a private cluster's API is reached on from its client network: a virtual IP " +
+					"held by the control plane, the API server's certificate name, and so the cluster's endpoint. Null for a " +
+					"public cluster, for a private cluster built before it was introduced and not yet upgraded, while an " +
+					"upgrade that gives one is still rolling out, and from a platform that does not report it.",
+				Computed: true,
+			},
 			"kube_config": schema.SingleNestedAttribute{
 				MarkdownDescription: "Structured cluster credentials parsed from the kubeconfig, for wiring the " +
 					"`kubernetes` and `helm` providers directly. Sensitive. Null until the cluster reaches `SUCCESS`. " +
@@ -731,6 +739,7 @@ func (r *K8sClusterResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if versionChanged || hardwareChanged {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("kube_config"), types.ObjectUnknown(kubeConfigAttrTypes()))...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("api_endpoint"), types.StringUnknown())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("client_vip"), types.StringUnknown())...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ssh_key_encoded"), types.StringUnknown())...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("private_key_encoded"), types.StringUnknown())...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("status"), types.StringUnknown())...)
@@ -1673,6 +1682,7 @@ func (r *K8sClusterResource) applyServerState(ctx context.Context, m *K8sCluster
 	m.NodeIPRange = types.StringValue(cl.NodeIPRange)
 
 	m.APIEndpoint = tfutil.StringOrNull(cl.APIEndpoint)
+	m.ClientVIP = tfutil.StringOrNull(cl.ClientVIP)
 	m.KubeConfig, m.PrivateKeyEncoded = clusterCredentials(ctx, m.ExcludeCredentialsFromState, cl)
 	m.SSHKeyEncoded = tfutil.StringOrNull(cl.SSHKeyEncoded) // the public half; not a secret
 	m.Status = types.StringValue(cl.Status)

@@ -30,6 +30,7 @@ func (r *K8sClusterResource) initializeClusterCreation(ctx context.Context, data
 	data.Status = types.StringValue("RESERVING")
 	data.Blocked = types.BoolValue(true)
 	data.APIEndpoint, data.SSHKeyEncoded, data.PrivateKeyEncoded, data.DateCreated = types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull()
+	data.ClientVIP = types.StringNull()
 	data.KubeConfig = types.ObjectNull(kubeConfigAttrTypes())
 	data.MasterNodeCount, data.WorkerNodeCount, data.NodePoolCount, data.IPAddressesCount = types.Int64Null(), types.Int64Null(), types.Int64Null(), types.Int64Null()
 	if data.MasterFlavorID.IsUnknown() {

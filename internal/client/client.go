@@ -796,11 +796,14 @@ type CreateVmRequest struct {
 	DiskType       string  `json:"diskType"`
 	LocalNetworkID int64   `json:"localNetworkId"`
 	PrivateIP      *string `json:"privateIp,omitempty"`
-	PublicIPID     *int64  `json:"publicIpId,omitempty"`
-	Password       string  `json:"password"`
-	SSHPublicKey   *string `json:"sshPublicKey,omitempty"`
-	Description    *string `json:"description,omitempty"`
-	DNS            *string `json:"dns,omitempty"`
+	// AllowGatewayAddress lets PrivateIP be the network's gateway address (the VM is to be the
+	// network's gateway). Sent only when true: a panel without it ignores the field.
+	AllowGatewayAddress bool    `json:"allowGatewayAddress,omitempty"`
+	PublicIPID          *int64  `json:"publicIpId,omitempty"`
+	Password            string  `json:"password"`
+	SSHPublicKey        *string `json:"sshPublicKey,omitempty"`
+	Description         *string `json:"description,omitempty"`
+	DNS                 *string `json:"dns,omitempty"`
 	// UserData is cloud-init user-data applied at first boot. Plain (not base64);
 	// the backend requires it to start with "#cloud-config" or "#!".
 	UserData *string `json:"userData,omitempty"`

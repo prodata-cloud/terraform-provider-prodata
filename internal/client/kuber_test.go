@@ -25,7 +25,7 @@ import (
 // silently decode to a zero value.
 const clusterGetSuccessBody = `{"error":0,"errMessage":null,"data":{` +
 	`"id":313,"status":{"id":1,"name":"SUCCESS","description":"Успешно"},` +
-	`"kuberVersion":"v1.31.4","name":"tf-cluster","apiEndpoint":"https://10.0.0.5:6443",` +
+	`"kuberVersion":"v1.31.4","name":"tf-cluster","apiEndpoint":"https://10.0.0.5:6443","clientVip":"10.0.0.5",` +
 	`"isPublic":false,"sshKeyEncoded":"c3NoLWtleQ==","privateKeyEncoded":"cHJpdmF0ZQ==",` +
 	`"clusterConfigSecret":"a3ViZWNvbmZpZw==","isHa":true,` +
 	`"masterNodeCount":3,"workerNodeCount":2,"nodePoolCount":1,` +
@@ -419,6 +419,9 @@ func TestGetCluster_DecodesAllFields(t *testing.T) {
 	}
 	if cl.APIEndpoint != "https://10.0.0.5:6443" {
 		t.Errorf("APIEndpoint = %q", cl.APIEndpoint)
+	}
+	if cl.ClientVIP != "10.0.0.5" {
+		t.Errorf("ClientVIP = %q, want from clientVip", cl.ClientVIP)
 	}
 	if cl.Kubeconfig != "a3ViZWNvbmZpZw==" {
 		t.Errorf("Kubeconfig = %q, want from clusterConfigSecret", cl.Kubeconfig)
