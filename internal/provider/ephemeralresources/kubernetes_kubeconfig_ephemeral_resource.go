@@ -192,9 +192,35 @@ func (e *K8sKubeconfigEphemeralResource) Open(ctx context.Context, req ephemeral
 		return
 	}
 
+	// Newer panels no longer put the kubeconfig on getCluster: it comes from their kubeconfig
+	// endpoint, which needs Kubernetes WRITE access and answers 409 until it is ready.
+	secret, err := client.RetryOnBusy(ctx, client.RetryTimeoutShort, func() (string, error) {
+		return e.c.ClusterKubeconfig(ctx, cl, scopeOpts(data.Region, data.ProjectTag))
+	})
+	if err != nil {
+		switch {
+		case client.IsAPIError(err, 714):
+			resp.Diagnostics.AddError("Not allowed to download the kubeconfig",
+				fmt.Sprintf("The panel hands the kubeconfig of cluster %d only to callers with Kubernetes write "+
+					"access to the cluster's project, and this API key does not have it.", id))
+		case client.IsKuberNotFound(err):
+			resp.Diagnostics.AddError("Kubernetes cluster not found",
+				fmt.Sprintf("The panel found cluster %d but not its credentials in this region and project. "+
+					"Check region and project_tag: the credentials are served only in the cluster's own project.", id))
+		case client.IsKubeconfigNotReady(err):
+			resp.Diagnostics.AddError("Kubeconfig is not available",
+				fmt.Sprintf("Cluster %d has status %s and its kubeconfig is not ready yet. Wait until the "+
+					"cluster is ready and run the operation again.", id, cl.Status))
+		default:
+			resp.Diagnostics.AddError("Unable to download the kubeconfig",
+				fmt.Sprintf("Cluster %d: %s", id, client.KuberErrorDetail(err)))
+		}
+		return
+	}
+
 	// Diagnostics below name the cluster and its status only: nothing derived from the
 	// kubeconfig may ever appear in a message.
-	kc := client.ParseKubeConfig(cl.Kubeconfig)
+	kc := client.ParseKubeConfig(secret)
 	if kc == nil {
 		resp.Diagnostics.AddError("Kubeconfig is not available",
 			fmt.Sprintf("Cluster %d has status %s and the panel has not produced a kubeconfig for it. "+

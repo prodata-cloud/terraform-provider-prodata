@@ -137,7 +137,7 @@ func (r *K8sClusterResource) createDurableCluster(ctx context.Context, data *K8s
 		return
 	}
 	// Ready proof is already durable. A projection/credentials outage cannot justify recreation.
-	actual, readErr := r.waitForClusterReady(ctx, data.ID.ValueInt64(), "", opts)
+	actual, credentialsErr, readErr := r.waitForClusterReady(ctx, data.ID.ValueInt64(), "", opts)
 	if actual != nil {
 		if actual.ID != data.ID.ValueInt64() || actual.Name != data.Name.ValueString() {
 			resp.Diagnostics.AddError("Cluster Identity Changed", "Canonical readback returned another cluster; its original ownership is retained.")
@@ -152,7 +152,18 @@ func (r *K8sClusterResource) createDurableCluster(ctx context.Context, data *K8s
 	}
 	if actual != nil && actual.Kubeconfig == "" {
 		summary, detail := kubeconfigPendingDiag(actual.ID, data.ExcludeCredentialsFromState)
+		if credentialsErr != nil && !client.IsKubeconfigNotReady(credentialsErr) && !client.IsRetryableTransient(credentialsErr) {
+			detail += " The panel's last answer was: " + client.KuberErrorDetail(credentialsErr)
+		}
 		resp.Diagnostics.AddWarning(summary, detail)
+	}
+	// A panel that keeps the generated SSH key pair hands its private key out only in the answer
+	// to the plain create, never in a creation operation.
+	if actual != nil && actual.PrivateKeyEncoded == "" && data.SSHAccessEnabled.ValueBool() &&
+		len(data.PublicKey.ValueString()) <= panelMinPublicKeyBytes && !credentialsExcluded(data.ExcludeCredentialsFromState) {
+		resp.Diagnostics.AddWarning("The nodes' generated SSH private key was not received",
+			fmt.Sprintf("The panel created cluster %d with a generated SSH key pair but did not hand out its private key, "+
+				"so private_key_encoded stays empty. To reach the nodes over SSH, set public_key to a key you hold.", actual.ID))
 	}
 }
 

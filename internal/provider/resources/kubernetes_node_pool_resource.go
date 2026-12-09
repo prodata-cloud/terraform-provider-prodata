@@ -683,8 +683,9 @@ func (r *K8sNodePoolResource) ensureClusterMutable(ctx context.Context, clusterI
 // status SUCCESS and its live fields match `want`. Pools rest at SUCCESS and the
 // mutating calls are async, so a plain "status == SUCCESS" check can return on the
 // stale pre-mutation snapshot; matching the requested fields makes the wait
-// edge-correct. Pools never reach FAIL/DELETED, so there is no terminal-error
-// branch (a vanished pool is reported as not-found). ADR-K5.
+// edge-correct. Newer panels do report a failed pool (FAIL) and a pool being removed
+// (DELETING, DELETED); those end the wait with an error. A vanished pool is reported
+// as not-found. ADR-K5.
 func (r *K8sNodePoolResource) waitForPoolReady(ctx context.Context, poolID int64, want *K8sNodePoolModel, opts *client.RequestOpts) (*client.NodePool, error) {
 	var consecutiveErrs int
 	var last *client.NodePool
@@ -697,6 +698,12 @@ func (r *K8sNodePoolResource) waitForPoolReady(ctx context.Context, poolID int64
 			tflog.Debug(ctx, "Polling node pool", map[string]any{"id": poolID, "status": pool.Status})
 			if pool.Status == client.ClusterStatusSuccess && nodePoolMatchesDesired(pool, want) {
 				return pool, nil
+			}
+			switch pool.Status {
+			case client.ClusterStatusFail:
+				return pool, fmt.Errorf("node pool %d failed (status FAIL); check it in the ProData console", poolID)
+			case client.ClusterStatusDeleting, client.ClusterStatusDeleted:
+				return pool, fmt.Errorf("node pool %d is being deleted (status %s)", poolID, pool.Status)
 			}
 		case client.IsKuberNotFound(err):
 			return last, fmt.Errorf("node pool %d disappeared while waiting", poolID)

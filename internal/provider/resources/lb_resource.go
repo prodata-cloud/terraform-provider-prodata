@@ -836,13 +836,13 @@ func (r *LbResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
 	defer cancel()
 
-	var err error
+	var del func() error
 	switch source {
 	case client.LbSourceCCM:
-		err = r.c.DeleteLoadBalancerCCM(ctx, id, opts)
+		del = func() error { return r.c.DeleteLoadBalancerCCM(ctx, id, opts) }
 	case client.LbSourceFrontend, "":
 		// "" handles legacy imports where Source was never populated; default to frontend.
-		err = r.c.DeleteLoadBalancerFrontend(ctx, id, opts)
+		del = func() error { return r.c.DeleteLoadBalancerFrontend(ctx, id, opts) }
 	default:
 		resp.Diagnostics.AddError(
 			"Unknown load balancer source",
@@ -850,6 +850,10 @@ func (r *LbResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		)
 		return
 	}
+	// A newer panel answers 503 (Retry-After, X-Prodata-Retry-Safe) while the load balancer's
+	// backends are being rebuilt; nothing was deleted then, so the delete is sent again, as
+	// create and configure already do.
+	err := client.RetryVoidOnBusy(ctx, client.RetryTimeoutLong, del)
 	if err != nil {
 		if client.IsLoadBalancerNotFound(err) {
 			return
