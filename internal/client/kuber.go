@@ -137,6 +137,11 @@ type CreateClusterRequest struct {
 	IsHA               bool     `json:"isHa"`
 	MasterNodeConfigID int64    `json:"masterNodeConfigId"`
 	Description        string   `json:"description,omitempty"`
+	// GatewaySelection routes the nodes through a chosen VM or router (newer panels only; the
+	// panel refuses an explicit null, so it is left out when unset).
+	GatewaySelection *ClusterGatewaySelection `json:"gatewaySelection,omitempty"`
+	// ReservedIPPoolID gives the cluster a public IP kept from a deleted cluster or load balancer.
+	ReservedIPPoolID *int64 `json:"reservedIpPoolId,omitempty"`
 }
 
 // CreateNodePoolRequest is the body for POST /createNewNodePool

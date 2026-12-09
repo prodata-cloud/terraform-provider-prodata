@@ -210,5 +210,7 @@ func (p *ProDataProvider) DataSources(ctx context.Context) []func() datasource.D
 		datasources.NewK8sNodePoolDataSource,
 		datasources.NewK8sVersionsDataSource,
 		datasources.NewK8sFlavorsDataSource,
+		datasources.NewGatewayCandidatesDataSource,
+		datasources.NewLocalNetworkConnectivityDataSource,
 	}
 }

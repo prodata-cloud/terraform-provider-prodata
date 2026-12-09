@@ -38,6 +38,7 @@ func (r *K8sClusterResource) initializeClusterCreation(ctx context.Context, data
 	if data.NodeIPRange.IsUnknown() {
 		data.NodeIPRange = types.StringNull()
 	}
+	data.SelectedGatewayAtCreation = types.ObjectNull(k8sSelectedGatewayAttrTypes())
 	resp.Diagnostics.Append(resp.State.Set(ctx, data)...)
 	if resp.Diagnostics.HasError() {
 		return fmt.Errorf("the pre-HTTP cluster identity could not be checkpointed")
@@ -144,6 +145,7 @@ func (r *K8sClusterResource) createDurableCluster(ctx context.Context, data *K8s
 			return
 		}
 		r.applyServerState(ctx, data, actual, opts.Region, opts.ProjectTag)
+		r.refreshSelectedGateway(ctx, data, opts)
 		resp.Diagnostics.Append(resp.State.Set(ctx, data)...)
 	}
 	if readErr != nil {

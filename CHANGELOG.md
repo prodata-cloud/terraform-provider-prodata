@@ -13,6 +13,8 @@ All notable changes to this provider are documented here. The format is based on
 - VM backups, snapshots, backup schedules, and separate VMs restored from backups. Creation records a durable identity before submission and retains uncertain outcomes for reconciliation. Restored VM name, CPU, RAM and description update in place.
 - Security groups with ordered rules and conditional bindings to VM interfaces, using project- and region-scoped v2 APIs.
 - Load balancer backend groups may follow an Auto Scaling Group, including when it has no current members.
+- `prodata_kubernetes_cluster`: `gateway_selection` orders the cluster with a chosen VM or router as its nodes' gateway (checked against the panel's order capabilities first), and moves the nodes on a version upgrade made with a changed selection; `selected_gateway_at_creation` reports the ordered gateway. `keep_public_ip_on_destroy` keeps the public IP of a destroyed cluster reserved, and `reserved_ip_pool_id` gives such an IP to a new cluster.
+- Data sources `prodata_gateway_candidates` (a network's possible gateways) and `prodata_local_network_connectivity` (whether a network reaches the internet).
 
 ### Changed
 

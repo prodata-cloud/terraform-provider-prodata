@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -518,6 +519,14 @@ type credPanel struct {
 	creates    int
 	// listFails makes that many getClusters calls fail (HTTP 503) before they answer.
 	listFails int
+
+	// gatewayOrderable answers the order capabilities (selectedGatewayEnabled); nil makes the
+	// endpoint missing, as on an older panel. selected is the cluster's ordered gateway as the
+	// network configuration reports it. reserveBody and upgradeBodies record what was sent.
+	gatewayOrderable *bool
+	selected         map[string]any
+	reserveBody      map[string]any
+	upgradeBodies    []string
 }
 
 // makeNewer turns p into a panel with the kubeconfig endpoint (see credPanel.newer) whose
@@ -545,6 +554,7 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const base = "/panel-main/api/kubernetes"
 
+		raw, _ := io.ReadAll(r.Body)
 		p.mu.Lock()
 		p.requests = append(p.requests, r.Method+" "+r.URL.Path)
 		failRead, onReadFail, onRead, read := false, p.onReadFail, p.onRead, 0
@@ -555,7 +565,9 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == base+"/updateClusterKuberVersion/313" {
 			p.cluster.version = r.URL.Query().Get("version")
+			p.upgradeBodies = append(p.upgradeBodies, string(raw))
 		}
+		orderable, selected := p.gatewayOrderable, p.selected
 		view, newer, credReply := p.cluster, p.newer, p.credReply
 		p.mu.Unlock()
 		prefix := "/panel-main/api/v2/kubernetes/cluster-operations/"
@@ -570,6 +582,7 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 				if strings.HasSuffix(tail, "/reservations") {
 					p.creationUUID = id
 					p.creationStatus = "RESERVED"
+					_ = json.Unmarshal(raw, &p.reserveBody)
 				}
 				if strings.HasSuffix(tail, "/submit") {
 					p.creationStatus = "SUCCESS"
@@ -591,6 +604,24 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 				delete(b, "privateKeyEncoded")
 			}
 			return b
+		}
+
+		v2 := func(status int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": status == http.StatusOK, "data": v})
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/v2/kubernetes/order-capabilities":
+			if orderable == nil {
+				v2(http.StatusNotFound, nil)
+				return
+			}
+			v2(http.StatusOK, map[string]any{"selectedGatewayEnabled": *orderable})
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/v2/kubernetes/clusters/313/network-configuration":
+			v2(http.StatusOK, map[string]any{"networkId": 7, "selectedGatewayAtCreation": selected})
+			return
 		}
 
 		var data any

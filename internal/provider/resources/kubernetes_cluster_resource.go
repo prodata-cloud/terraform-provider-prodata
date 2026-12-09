@@ -80,6 +80,11 @@ type K8sClusterModel struct {
 	IPAddressesCount  types.Int64    `tfsdk:"ip_addresses_count"`
 	DateCreated       types.String   `tfsdk:"date_created"`
 	Timeouts          timeouts.Value `tfsdk:"timeouts"`
+
+	GatewaySelection          types.Object `tfsdk:"gateway_selection"`
+	SelectedGatewayAtCreation types.Object `tfsdk:"selected_gateway_at_creation"`
+	ReservedIPPoolID          types.Int64  `tfsdk:"reserved_ip_pool_id"`
+	KeepPublicIPOnDestroy     types.Bool   `tfsdk:"keep_public_ip_on_destroy"`
 }
 
 // K8sKubeConfigModel is the structured kube_config block: the connection fields
@@ -553,6 +558,9 @@ func (r *K8sClusterResource) Schema(ctx context.Context, _ resource.SchemaReques
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
 	}
+	for name, a := range k8sGatewayAttributes() {
+		resp.Schema.Attributes[name] = a
+	}
 }
 
 func (r *K8sClusterResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -579,6 +587,11 @@ func (r *K8sClusterResource) ValidateConfig(ctx context.Context, req resource.Va
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	if !cfg.ReservedIPPoolID.IsNull() && !cfg.PublicEndpointEnabled.IsUnknown() && !cfg.PublicEndpointEnabled.ValueBool() {
+		resp.Diagnostics.AddAttributeError(path.Root("reserved_ip_pool_id"), "A reserved public IP needs a public endpoint",
+			"reserved_ip_pool_id gives the cluster's public endpoint its IP; set public_endpoint_enabled = true or remove it.")
 	}
 
 	if cfg.MasterFlavorID.IsUnknown() || cfg.ControlPlaneSize.IsUnknown() {
@@ -689,6 +702,11 @@ func (r *K8sClusterResource) ModifyPlan(ctx context.Context, req resource.Modify
 	r.planNodeIPRange(ctx, cfg, plan, &state, &resp.Diagnostics)
 
 	versionChanged := !plan.KubernetesVersion.Equal(state.KubernetesVersion)
+	if !plan.GatewaySelection.Equal(state.GatewaySelection) && !versionChanged && !plan.GatewaySelection.IsNull() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("gateway_selection"), "The gateway changes only with a version upgrade",
+			"A cluster's nodes move to another gateway only when kubernetes_version changes in the same apply. "+
+				"This change is recorded; the nodes keep their current gateway until then.")
+	}
 	hardwareChanged := !plan.MasterFlavorID.Equal(state.MasterFlavorID) || !plan.ControlPlaneSize.Equal(state.ControlPlaneSize)
 	if hardwareChanged {
 		resp.Diagnostics.AddWarning("Control-plane resizing uses a gradual replacement", "Changing the selected master flavor rolls control-plane machines one at a time while the cluster keeps its ID, requiring capacity and one spare node IP for a surge machine. The update requires a compatible panel and Kubernetes service. Disk shrinking is refused.")
@@ -882,6 +900,14 @@ func (r *K8sClusterResource) Create(ctx context.Context, req resource.CreateRequ
 		LocalNetID:   plan.NetworkID.ValueInt64(),
 		IsHA:         plan.HighAvailability.ValueBool(),
 	}
+	if !plan.ReservedIPPoolID.IsNull() && !plan.ReservedIPPoolID.IsUnknown() {
+		pool := plan.ReservedIPPoolID.ValueInt64()
+		wire.ReservedIPPoolID = &pool
+	}
+	wire.GatewaySelection = k8sGatewaySelection(ctx, plan.GatewaySelection, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	// node_ip_range is Optional+Computed: only pin it on the wire when the user set it.
 	// When omitted (unknown/null in the plan) the backend auto-allocates a free range
 	// and echoes it back, which Read reflects into state.
@@ -976,6 +1002,12 @@ func (r *K8sClusterResource) Create(ctx context.Context, req resource.CreateRequ
 		resp.Diagnostics.AddError("Durable Cluster Creation API Required", err.Error())
 		return
 	}
+	if wire.GatewaySelection != nil {
+		r.requireSelectedGateway(ctx, wire.KuberVersion, opts, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
 	plan.MasterFlavorID = types.Int64Value(wire.MasterNodeConfigID)
 	reservationStarted = true
 	r.createDurableCluster(ctx, &plan, wire, opts, resp)
@@ -1054,6 +1086,7 @@ func (r *K8sClusterResource) Read(ctx context.Context, req resource.ReadRequest,
 	cl = r.withKubeconfig(ctx, cl, data.ExcludeCredentialsFromState, opts)
 	r.applyServerState(ctx, &data, cl, region, projectTag)
 	keepPriorCredentials(&data, cl, priorConfig, priorKey)
+	r.refreshSelectedGateway(ctx, &data, opts)
 	if !data.MasterFlavorID.IsNull() && !data.MasterFlavorID.IsUnknown() && data.MasterFlavorID.ValueInt64() > 0 {
 		hardware, hardwareErr := r.c.ControlPlaneHardware(ctx, id, opts)
 		if hardwareErr != nil {
@@ -1133,8 +1166,23 @@ func (r *K8sClusterResource) Update(ctx context.Context, req resource.UpdateRequ
 		// ADR-K7: serialize per-cluster mutations within this process and refuse to
 		// act on a FAILed or in-flight (blocked) cluster. The lock is held through the
 		// read-back below.
-		if _, err := r.c.UpdateClusterVersion(ctx, id, plan.KubernetesVersion.ValueString(), opts); err != nil {
-			resp.Diagnostics.AddError("Unable to upgrade Kubernetes version", client.KuberErrorDetail(err))
+		var upgradeErr error
+		if gw := k8sGatewaySelection(ctx, plan.GatewaySelection, &resp.Diagnostics); gw != nil && !plan.GatewaySelection.Equal(state.GatewaySelection) {
+			// Only a changed selection is sent: the nodes keep their gateway through a plain upgrade,
+			// and re-sending an old selection would fail once its address had moved.
+			r.requireSelectedGateway(ctx, plan.KubernetesVersion.ValueString(), opts, &resp.Diagnostics)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			_, upgradeErr = r.c.UpdateClusterVersionWithGateway(ctx, id, plan.KubernetesVersion.ValueString(), *gw, opts)
+		} else if !resp.Diagnostics.HasError() {
+			_, upgradeErr = r.c.UpdateClusterVersion(ctx, id, plan.KubernetesVersion.ValueString(), opts)
+		}
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if upgradeErr != nil {
+			resp.Diagnostics.AddError("Unable to upgrade Kubernetes version", client.KuberErrorDetail(upgradeErr))
 			return
 		}
 		var waitErr error
@@ -1312,7 +1360,11 @@ func (r *K8sClusterResource) Delete(ctx context.Context, req resource.DeleteRequ
 			resp.Diagnostics.AddError("Durable Cluster Deletion API Required", err.Error())
 			return
 		}
-		if err := r.c.DeleteCluster(ctx, id, opts); err != nil {
+		del := r.c.DeleteCluster
+		if data.KeepPublicIPOnDestroy.ValueBool() {
+			del = r.c.DeleteClusterKeepingIP
+		}
+		if err := del(ctx, id, opts); err != nil {
 			resp.Diagnostics.AddError("Unable to delete Kubernetes cluster", client.KuberErrorDetail(err))
 			return
 		}
@@ -1632,6 +1684,15 @@ func (r *K8sClusterResource) applyServerState(ctx context.Context, m *K8sCluster
 
 	if cl.MasterNodeConfig != nil {
 		m.MasterFlavorID = types.Int64Value(cl.MasterNodeConfig.ID)
+	}
+	if m.SelectedGatewayAtCreation.IsUnknown() {
+		m.SelectedGatewayAtCreation = types.ObjectNull(k8sSelectedGatewayAttrTypes())
+	}
+	if m.KeepPublicIPOnDestroy.IsNull() || m.KeepPublicIPOnDestroy.IsUnknown() {
+		m.KeepPublicIPOnDestroy = types.BoolValue(false)
+	}
+	if m.GatewaySelection.IsUnknown() {
+		m.GatewaySelection = types.ObjectNull(k8sGatewaySelectionAttrTypes())
 	}
 }
 
