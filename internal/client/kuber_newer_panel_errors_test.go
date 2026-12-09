@@ -59,3 +59,15 @@ func TestKuberErrorDetail_NewerPanel(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIError_VMCodeHints(t *testing.T) {
+	for code, want := range map[int]string{999: "restart it", 1000: "more than one network", 1001: "destroy again"} {
+		err := &APIError{StatusCode: 409, Codes: []int{code}, Message: "панель говорит нет"}
+		if got := err.Error(); !strings.Contains(got, want) || !strings.Contains(got, "панель говорит нет") {
+			t.Errorf("code %d: %q must keep the panel text and add %q", code, got, want)
+		}
+	}
+	if got := (&APIError{StatusCode: 409, Codes: []int{614}, Message: "x"}).Error(); strings.Contains(got, ". ") {
+		t.Errorf("no hint for other codes: %q", got)
+	}
+}

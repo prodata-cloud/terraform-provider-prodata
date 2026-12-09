@@ -17,9 +17,27 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	if len(e.Codes) > 0 {
-		return fmt.Sprintf("api error %v (http %d): %s", e.Codes, e.StatusCode, e.Message)
+		msg := fmt.Sprintf("api error %v (http %d): %s", e.Codes, e.StatusCode, e.Message)
+		for _, c := range e.Codes {
+			if hint, ok := codeHints[c]; ok {
+				msg += ". " + hint
+			}
+		}
+		return msg
 	}
 	return fmt.Sprintf("api error (http %d): %s", e.StatusCode, e.Message)
+}
+
+// codeHints says what to do about panel codes whose text alone does not (and which the
+// provider's calls may receive in the caller's profile language): the VM network-settings
+// refusals 999 and 1000 and the unconfirmed VM deletion 1001. None is retried.
+var codeHints = map[int]string{
+	999: "The server has configuration changes that are not applied yet: start or restart it, " +
+		"then apply again.",
+	1000: "The server has a default gateway in more than one network, so its gateway cannot be read " +
+		"or changed; contact ProData support to keep the gateway in one network.",
+	1001: "The panel could not confirm the server's deletion: run the destroy again in a few minutes, " +
+		"and contact ProData support if it persists.",
 }
 
 // HasCode reports whether this API error contains the given error code.

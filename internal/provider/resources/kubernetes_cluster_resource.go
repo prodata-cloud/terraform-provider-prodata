@@ -230,6 +230,31 @@ const (
 	k8sMaxNameLen = 24
 )
 
+// k8sVersionRegex is the plain x.y[.z] form (optional leading v) the panel checks steps on.
+var k8sVersionRegex = regexp.MustCompile(`^v?(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?$`)
+
+// k8sVersionStepAllowed mirrors the panel's rule for a version change: a newer (or the same)
+// patch of the same minor version, or the next minor version. CAPI refuses skipping a minor
+// version and kubeadm does not downgrade, so anything else would only fail after the panel had
+// accepted it. A version outside the plain form is left to the panel.
+func k8sVersionStepAllowed(from, to string) bool {
+	f, t := k8sVersionRegex.FindStringSubmatch(from), k8sVersionRegex.FindStringSubmatch(to)
+	if f == nil || t == nil {
+		return true
+	}
+	num := func(m []string, i int) int {
+		n, _ := strconv.Atoi(m[i])
+		return n
+	}
+	if num(t, 1) != num(f, 1) {
+		return false
+	}
+	if num(t, 2) == num(f, 2) {
+		return num(t, 3) >= num(f, 3)
+	}
+	return num(t, 2) == num(f, 2)+1
+}
+
 // k8sNameRegex: lowercase letters, digits and hyphens; no leading/trailing
 // hyphen. The backend silently lowercases names, so we require lowercase up front
 // to keep state stable.
@@ -660,6 +685,17 @@ func (r *K8sClusterResource) ModifyPlan(ctx context.Context, req resource.Modify
 	r.planNodeIPRange(ctx, cfg, plan, &state, &resp.Diagnostics)
 
 	versionChanged := !plan.KubernetesVersion.Equal(state.KubernetesVersion)
+	if versionChanged && !plan.KubernetesVersion.IsUnknown() && !state.KubernetesVersion.IsNull() {
+		from, to := state.KubernetesVersion.ValueString(), plan.KubernetesVersion.ValueString()
+		if !k8sVersionStepAllowed(from, to) {
+			resp.Diagnostics.AddAttributeError(path.Root("kubernetes_version"),
+				"Unsupported Kubernetes version change",
+				fmt.Sprintf("The cluster runs %s and cannot move to %s: Kubernetes can only be upgraded to a "+
+					"newer patch of the same minor version or to the next minor version (no skipping a minor "+
+					"version, no downgrade). Upgrade one minor version at a time.", from, to))
+			return
+		}
+	}
 
 	// ADR-K3: a version upgrade rolls the control plane and can rewrite the kubeconfig /
 	// api_endpoint (and the credentials), and transits the cluster through
