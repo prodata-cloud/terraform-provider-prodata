@@ -12,8 +12,6 @@ All notable changes to this provider are documented here. The format is based on
 
 ## [0.31.2] - 2026-12-09
 
-## [0.31.2] - 2026-12-09
-
 Compatibility with the newer panel API, which already runs on the test environment. Every change keeps working against older panels.
 
 ### Fixed
