@@ -502,6 +502,28 @@ type credPanel struct {
 
 	// onRead, if set, runs as each getCluster call is served, with its number counting from 1.
 	onRead func(n int)
+
+	// newer turns this into a panel that has the kubeconfig endpoint: getCluster carries
+	// neither the kubeconfig nor the private key, createCluster returns the private key, and
+	// GET /getClusterKubeconfig/313 answers with credReply (HTTP status, body).
+	newer     bool
+	credReply [2]any
+}
+
+// makeNewer turns p into a panel with the kubeconfig endpoint (see credPanel.newer) whose
+// endpoint hands out the kubeconfig.
+func (p *credPanel) makeNewer() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.newer = true
+	p.credReply = [2]any{http.StatusOK, `{"error":0,"errMessage":null,"data":"` + p.cluster.secret + `"}`}
+}
+
+// refuseCredentials makes the kubeconfig endpoint answer with status and body.
+func (p *credPanel) refuseCredentials(status int, body string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.credReply = [2]any{status, body}
 }
 
 func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
@@ -524,8 +546,16 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 		if r.Method == http.MethodPost && r.URL.Path == base+"/updateClusterKuberVersion/313" {
 			p.cluster.version = r.URL.Query().Get("version")
 		}
-		view := p.cluster
+		view, newer, credReply := p.cluster, p.newer, p.credReply
 		p.mu.Unlock()
+		bodyOf := func(v credClusterView) map[string]any {
+			b := credClusterBody(v)
+			if newer {
+				delete(b, "clusterConfigSecret")
+				delete(b, "privateKeyEncoded")
+			}
+			return b
+		}
 
 		var data any
 		switch {
@@ -535,8 +565,23 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 			data = []any{}
 		case r.Method == http.MethodPost && r.URL.Path == base+"/createCluster":
 			data = credClusterBody(credClusterView{status: "NEW", version: view.version})
+			if newer {
+				data = bodyOf(credClusterView{status: "NEW", version: view.version})
+				data.(map[string]any)["privateKeyEncoded"] = view.private
+			}
 		case r.Method == http.MethodPost && r.URL.Path == base+"/updateClusterKuberVersion/313":
-			data = credClusterBody(view)
+			data = bodyOf(view)
+		case r.Method == http.MethodGet && r.URL.Path == base+"/getClusterKube"+"config/313":
+			if !newer {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":404,"message":"No static resource"}]}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(credReply[0].(int))
+			_, _ = w.Write([]byte(credReply[1].(string)))
+			return
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getCluster/313":
 			if onRead != nil {
 				onRead(read)
@@ -550,7 +595,7 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 				_, _ = w.Write([]byte(`{"error":500,"errMessage":"boom","data":null}`))
 				return
 			}
-			data = credClusterBody(view)
+			data = bodyOf(view)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)

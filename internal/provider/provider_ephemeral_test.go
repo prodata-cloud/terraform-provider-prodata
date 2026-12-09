@@ -195,6 +195,13 @@ func (p *ephPanel) seen() ([]string, []http.Header) {
 func ephCluster(t *testing.T, status, secret string) func(w http.ResponseWriter, r *http.Request) {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A panel without the kubeconfig endpoint: Spring's V2-shaped 404 for an unknown path.
+		if r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/kubernetes/getClusterKubeconfig/313" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":404,"message":"No static resource"}]}`))
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != "/panel-main/api/kubernetes/getCluster/313" {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)

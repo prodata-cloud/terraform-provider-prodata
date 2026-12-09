@@ -456,6 +456,94 @@ func (c *Client) GetCluster(ctx context.Context, id int64, opts *RequestOpts) (*
 	return singleCluster(dto, err, fmt.Sprintf("get cluster %d", id))
 }
 
+// ErrKubeconfigEndpointMissing reports a panel that predates the dedicated
+// kubeconfig endpoint. Such a panel still sends the kubeconfig inline on getCluster
+// (clusterConfigSecret), so the caller falls back to that.
+var ErrKubeconfigEndpointMissing = errors.New("the panel has no kubeconfig endpoint")
+
+// GetClusterKubeconfig downloads a cluster's admin kubeconfig (base64, the same
+// encoding clusterConfigSecret used) from GET /getClusterKubeconfig/{id}. Newer
+// panels no longer put the kubeconfig or the SSH private key on getCluster, and
+// this endpoint needs Kubernetes WRITE access on the cluster's project.
+//
+// Errors keep the panel's own codes in a V1 envelope at the same HTTP status:
+// 404 "Cluster not found", 409 "Cluster credentials are not ready" or "Cluster
+// changed while retrieving credentials; retry the request", 503 "Cluster
+// credentials are temporarily unavailable", and 714 (V2 envelope) for a caller
+// without write access. A 404 that is not a V1 envelope is the endpoint itself
+// missing (an older panel): ErrKubeconfigEndpointMissing.
+//
+// The response body is a credential: it is dropped from every returned error.
+func (c *Client) GetClusterKubeconfig(ctx context.Context, id int64, opts *RequestOpts) (string, error) {
+	path := fmt.Sprintf("%s/getClusterKubeconfig/%d", kuberBasePath, id)
+	statusCode, respBody, err := c.doRequest(ctx, http.MethodGet, path, nil, withEnglishLang(opts))
+	if err != nil {
+		return "", err
+	}
+	if (statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed) && !isV1Envelope(respBody) {
+		return "", ErrKubeconfigEndpointMissing
+	}
+	data, apiErr := parseV1Response[string](statusCode, respBody)
+	if apiErr != nil {
+		apiErr.RawBody = ""
+		return "", apiErr
+	}
+	return data, nil
+}
+
+// isV1Envelope reports whether body is a V1 {error,errMessage,data} object.
+func isV1Envelope(body []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return false
+	}
+	_, ok := fields["error"]
+	return ok
+}
+
+// ClusterKubeconfig returns cl's base64 kubeconfig: the inline clusterConfigSecret
+// an older panel still sends, else the dedicated endpoint. An older panel without
+// the endpoint and without an inline kubeconfig (not produced yet) yields "", nil.
+// It does not ask while the cluster cannot have one (NEW, DELETING, DELETED).
+func (c *Client) ClusterKubeconfig(ctx context.Context, cl *Cluster, opts *RequestOpts) (string, error) {
+	if cl.Kubeconfig != "" {
+		return cl.Kubeconfig, nil
+	}
+	switch cl.Status {
+	case ClusterStatusNew, ClusterStatusDeleting, ClusterStatusDeleted:
+		return "", nil
+	}
+	secret, err := c.GetClusterKubeconfig(ctx, cl.ID, opts)
+	if errors.Is(err, ErrKubeconfigEndpointMissing) {
+		return "", nil
+	}
+	// "Cluster changed while retrieving credentials; retry the request" asks for one
+	// immediate retry: the panel saw the cluster move under its read.
+	if err != nil && IsKubeconfigRetry(err) {
+		secret, err = c.GetClusterKubeconfig(ctx, cl.ID, opts)
+		if errors.Is(err, ErrKubeconfigEndpointMissing) {
+			return "", nil
+		}
+	}
+	return secret, err
+}
+
+// IsKubeconfigNotReady reports the panel's 409 "Cluster credentials are not
+// ready": the cluster has no usable kubeconfig yet (or right now).
+func IsKubeconfigNotReady(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict &&
+		strings.Contains(apiErr.Message, "credentials are not ready")
+}
+
+// IsKubeconfigRetry reports the panel's 409 "Cluster changed while retrieving
+// credentials; retry the request".
+func IsKubeconfigRetry(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict &&
+		strings.Contains(apiErr.Message, "changed while retrieving credentials")
+}
+
 // ListClusters returns every non-DELETED cluster visible to the resolved
 // region+project (getClusters honors X-Region / X-Project-Tag). Used by the
 // cluster data source and for adopt-or-error after a lost create response.
