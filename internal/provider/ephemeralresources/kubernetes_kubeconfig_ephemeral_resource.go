@@ -205,7 +205,8 @@ func (e *K8sKubeconfigEphemeralResource) Open(ctx context.Context, req ephemeral
 					"access to the cluster's project, and this API key does not have it.", id))
 		case client.IsKuberNotFound(err):
 			resp.Diagnostics.AddError("Kubernetes cluster not found",
-				fmt.Sprintf("Cluster %d was not found in this region and project.", id))
+				fmt.Sprintf("The panel found cluster %d but not its credentials in this region and project. "+
+					"Check region and project_tag: the credentials are served only in the cluster's own project.", id))
 		case client.IsKubeconfigNotReady(err):
 			resp.Diagnostics.AddError("Kubeconfig is not available",
 				fmt.Sprintf("Cluster %d has status %s and its kubeconfig is not ready yet. Wait until the "+

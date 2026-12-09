@@ -438,19 +438,23 @@ func (r *K8sNodePoolResource) Create(ctx context.Context, req resource.CreateReq
 	// "Pool creation remains recoverable ..."). A new pool of this name that appears before a
 	// retry is the one this create made: stop and resolve it below rather than send the
 	// create again, which the reserved name would refuse.
-	attempt := 0
+	// When the pools cannot be listed before a retry, the previous 503 is answered again so the
+	// retry waits instead of sending a create that may be a second one.
+	var lastErr error
 	if _, err := retryKuberOnBusy(ctx, client.RetryTimeoutLong, func() (struct{}, error) {
-		attempt++
-		if attempt > 1 {
-			if pools, lerr := r.c.ListNodePools(ctx, clusterID, opts); lerr == nil {
-				for i := range pools {
-					if !beforeIDs[pools[i].ID] && strings.ToLower(pools[i].Name) == want {
-						return struct{}{}, nil
-					}
+		if lastErr != nil {
+			pools, lerr := r.c.ListNodePools(ctx, clusterID, opts)
+			if lerr != nil {
+				return struct{}{}, lastErr
+			}
+			for i := range pools {
+				if !beforeIDs[pools[i].ID] && strings.ToLower(pools[i].Name) == want {
+					return struct{}{}, nil
 				}
 			}
 		}
-		return struct{}{}, r.c.CreateNodePool(ctx, wire, opts)
+		lastErr = r.c.CreateNodePool(ctx, wire, opts)
+		return struct{}{}, lastErr
 	}); err != nil {
 		resp.Diagnostics.AddError("Unable to create node pool", client.KuberErrorDetail(err))
 		return

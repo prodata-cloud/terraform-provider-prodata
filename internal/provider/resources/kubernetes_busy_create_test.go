@@ -23,6 +23,7 @@ type poolPanel struct {
 	createReply cannedReply
 	poolStatus  string
 	refused     bool // the create is refused before anything is recorded
+	listFails   int  // that many pool listings after the create fail with HTTP 503
 	recorded    bool
 	posts       int
 }
@@ -44,6 +45,13 @@ func newPoolPanel(t *testing.T, p *poolPanel) *client.Client {
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getClusters":
 			data = []any{map[string]any{"id": 313, "name": "tfc", "status": map[string]any{"name": "SUCCESS"}}}
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getNodePoolsByClusters/313":
+			if p.recorded && p.listFails > 0 {
+				p.listFails--
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":503,"message":"restarting"}]}`))
+				return
+			}
 			pools := []any{}
 			if p.recorded {
 				pools = append(pools, pool)
@@ -126,5 +134,16 @@ func TestPoolCreate_SwitchedOffIsNotRetried(t *testing.T) {
 	}
 	if p.posts != 1 {
 		t.Errorf("createNewNodePool sent %d times; a switched-off operation must not be retried", p.posts)
+	}
+}
+
+func TestPoolCreate_NotSentAgainWhileThePoolsCannotBeListed(t *testing.T) {
+	p := &poolPanel{createReply: cannedReply{http.StatusServiceUnavailable, poolRecoverable}, poolStatus: "SUCCESS", listFails: 1}
+	resp := createPool(t, newPoolPanel(t, p))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	if p.posts != 1 {
+		t.Errorf("createNewNodePool sent %d times", p.posts)
 	}
 }

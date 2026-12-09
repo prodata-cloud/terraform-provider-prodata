@@ -19,7 +19,7 @@ Compatibility with the newer panel API, which already runs on the test environme
 
 ### Changed
 
-- `prodata_kubernetes_cluster`: `terraform plan` refuses a `kubernetes_version` change other than a newer patch of the same minor version or the next minor version, which the panel refuses after accepting the request.
+- `prodata_kubernetes_cluster`: `terraform plan` refuses a `kubernetes_version` change other than a newer patch of the same minor version or the next minor version, which the newer panel refuses after accepting the request. This applies to older panels too: a downgrade, which they accepted but the cluster cannot carry out, is now refused at plan time.
 - Error messages explain the newer panel's Kubernetes errors (a network without a router — 932, router not ready — 785/1006/1005, no free router address — 933, missing Kubernetes write access — 714, an operation still being settled — 961, and the new 409 texts) and the VM codes 999, 1000 and 1001.
 
 ## [0.31.1] - 2026-11-06

@@ -514,6 +514,8 @@ type credPanel struct {
 	createBusy bool
 	recorded   bool
 	creates    int
+	// listFails makes that many getClusters calls fail (HTTP 503) before they answer.
+	listFails int
 }
 
 // makeNewer turns p into a panel with the kubeconfig endpoint (see credPanel.newer) whose
@@ -570,10 +572,20 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getClusters":
 			data = []any{}
 			p.mu.Lock()
+			failList := p.recorded && p.listFails > 0
+			if failList {
+				p.listFails--
+			}
 			if p.recorded {
 				data = []any{bodyOf(view)}
 			}
 			p.mu.Unlock()
+			if failList {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":503,"message":"restarting"}]}`))
+				return
+			}
 		case r.Method == http.MethodPost && r.URL.Path == base+"/createCluster":
 			p.mu.Lock()
 			p.creates++
@@ -1116,5 +1128,85 @@ func TestCreate_ClusterRecordedDespiteA503IsAdopted(t *testing.T) {
 	defer panel.mu.Unlock()
 	if panel.creates != 1 {
 		t.Errorf("createCluster sent %d times; a recorded cluster must not be created again", panel.creates)
+	}
+}
+
+func credBusyCreate(t *testing.T, c *client.Client, ssh bool) resource.CreateResponse {
+	t.Helper()
+	_, sch := k8sObjType(t)
+	plan := k8sRaw(t, map[string]tftypes.Value{
+		"name": nirStr("tfc"), "kubernetes_version": nirStr("v1.31.4"),
+		"high_availability": credBool(false), "network_id": nirNum(7),
+		"pod_cidr": nirStr("10.244.0.0/16"), "master_flavor_id": nirNum(7),
+		"ssh_access_enabled": credBool(ssh), "public_endpoint_enabled": credBool(false),
+	})
+	req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch, Raw: plan}}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	(&K8sClusterResource{c: c}).Create(context.Background(), req, &resp)
+	return resp
+}
+
+// A failed list before a retry must not let the create go out a second time.
+func TestCreate_AdoptionWaitsWhileTheListFails(t *testing.T) {
+	c, panel := newCredPanel(t)
+	panel.mu.Lock()
+	panel.createBusy, panel.listFails = true, 1
+	panel.mu.Unlock()
+	resp := credBusyCreate(t, c, false)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	panel.mu.Lock()
+	defer panel.mu.Unlock()
+	if panel.creates != 1 {
+		t.Errorf("createCluster sent %d times", panel.creates)
+	}
+}
+
+// On a newer panel the generated private key is only in a successful create answer.
+func TestNewerPanel_AdoptedClusterWarnsAboutTheLostKey(t *testing.T) {
+	c, panel := newCredPanel(t)
+	panel.makeNewer()
+	panel.mu.Lock()
+	panel.createBusy = true
+	panel.mu.Unlock()
+	resp := credBusyCreate(t, c, true)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	found := false
+	for _, d := range resp.Diagnostics.Warnings() {
+		if strings.Contains(d.Summary(), "private key was not received") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("want the lost-key warning, got %v", resp.Diagnostics)
+	}
+}
+
+// An upgrade may move the API address: a kubeconfig the panel does not hand out right after it
+// must not be replaced by the one stored before the upgrade.
+func TestNewerPanel_UpgradeDoesNotKeepTheOldKubeconfig(t *testing.T) {
+	poll, grace := k8sPollInterval, k8sKubeconfigGrace
+	k8sPollInterval, k8sKubeconfigGrace = 10*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { k8sPollInterval, k8sKubeconfigGrace = poll, grace })
+	c, panel := newCredPanel(t)
+	panel.makeNewer()
+	panel.refuseCredentials(http.StatusConflict, `{"error":409,"errMessage":"Cluster credentials are not ready","data":null}`)
+	st, plan := credStateAndPlan(t, "null", "null", true)
+	plan = credPlanWithVersion(t, plan, "v1.32.1")
+	resp := resource.UpdateResponse{State: st}
+	(&K8sClusterResource{c: c}).Update(context.Background(), resource.UpdateRequest{State: st, Plan: plan}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	m := credStateModel(t, resp.State)
+	if !m.KubeConfig.IsNull() || m.PrivateKeyEncoded.ValueString() != credMarkerPrivateKey {
+		t.Errorf("want no kube_config and the kept private key: %v / %v", m.KubeConfig, m.PrivateKeyEncoded)
+	}
+	if len(resp.Diagnostics.Warnings()) != 1 {
+		t.Errorf("want one warning about the missing kubeconfig, got %v", resp.Diagnostics)
 	}
 }
