@@ -217,7 +217,8 @@ var lbRequests = map[string]string{
 	"ListLoadBalancers":                   "GET /api/loadbalancer/getUserLoadBalancers",
 	"ConfigureLoadBalancerFrontend":       "POST /api/loadbalancer/configureLoadbalancer/%d",
 	"ConfigureLoadBalancerCCM":            "POST /api/ccm/loadbalancer/configureLoadbalancer/%d",
-	"DeleteLoadBalancerFrontendKeepingIP": "POST /api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=%t",
+	"DeleteLoadBalancerFrontend":          "POST /api/loadbalancer/deleteLoadbalancer/%d",
+	"DeleteLoadBalancerFrontendKeepingIP": "POST /api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=true",
 	"DeleteLoadBalancerCCM":               "POST /api/ccm/loadbalancer/deleteLoadbalancer/%d",
 }
 

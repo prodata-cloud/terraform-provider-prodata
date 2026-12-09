@@ -310,14 +310,16 @@ func (c *Client) ConfigureLoadBalancerCCM(ctx context.Context, id int64, req Loa
 // DeleteLoadBalancerFrontend deletes a Frontend-source load balancer and its
 // hidden service VMs.
 func (c *Client) DeleteLoadBalancerFrontend(ctx context.Context, id int64, opts *RequestOpts) error {
-	return c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, false, opts)
+	_, err := doLBV1[json.RawMessage](ctx, c, http.MethodPost, fmt.Sprintf("/api/loadbalancer/deleteLoadbalancer/%d", id), nil, opts)
+	return err
 }
 
-// DeleteLoadBalancerFrontendKeepingIP deletes a Frontend-source load balancer; keepPublicIP keeps
-// its public IP reserved for a later load balancer (reservedIpPoolId) instead of releasing it.
-func (c *Client) DeleteLoadBalancerFrontendKeepingIP(ctx context.Context, id int64, keepPublicIP bool, opts *RequestOpts) error {
-	path := fmt.Sprintf("/api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=%t", id, keepPublicIP)
-	_, err := doLBV1[json.RawMessage](ctx, c, http.MethodPost, path, nil, opts)
+// DeleteLoadBalancerFrontendKeepingIP deletes a Frontend-source load balancer and keeps its public
+// IP reserved for a later load balancer (reservedIpPoolId) instead of releasing it. Without the
+// parameter (DeleteLoadBalancerFrontend) the panel leaves the IP's reservation as it is; an
+// explicit keepPublicIp=false would drop one made earlier.
+func (c *Client) DeleteLoadBalancerFrontendKeepingIP(ctx context.Context, id int64, opts *RequestOpts) error {
+	_, err := doLBV1[json.RawMessage](ctx, c, http.MethodPost, fmt.Sprintf("/api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=true", id), nil, opts)
 	return err
 }
 

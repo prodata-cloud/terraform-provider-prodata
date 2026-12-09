@@ -138,18 +138,20 @@ func TestLbCreate_SendsProxyProtocolAndTheReservedIP(t *testing.T) {
 	}
 }
 
-func TestLbCreate_ProxyProtocolOnAnOlderPanelFails(t *testing.T) {
+// An older panel creates the load balancer and ignores PROXY protocol: a warning, not an error that
+// would taint the load balancer and build it again on every apply.
+func TestLbCreate_ProxyProtocolOnAnOlderPanelWarns(t *testing.T) {
 	p := &lbFeaturePanel{}
 	r := &LbResource{c: p.client(t)}
 	plan, sr := lbValue(t, r, map[string]tftypes.Value{"proxy_protocol": tftypes.NewValue(tftypes.Bool, true)})
 	resp := lbCreate(t, r, plan, sr)
-	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Summary(), "PROXY") {
-		t.Fatalf("want the unsupported PROXY protocol error, got %v", resp.Diagnostics)
+	if resp.Diagnostics.HasError() || len(resp.Diagnostics.Warnings()) != 1 || !strings.Contains(resp.Diagnostics.Warnings()[0].Summary(), "PROXY") {
+		t.Fatalf("want one PROXY protocol warning, got %v", resp.Diagnostics)
 	}
 	var m LbResourceModel
 	resp.State.Get(context.Background(), &m)
-	if m.ID.ValueInt64() != 9 || m.ProxyProtocol.ValueBool() {
-		t.Errorf("the created load balancer must be in state without PROXY protocol: %+v", m)
+	if m.ID.ValueInt64() != 9 {
+		t.Errorf("the created load balancer must be in state: %+v", m)
 	}
 }
 
@@ -178,8 +180,9 @@ func TestLbDelete_KeepsThePublicIPWhenAsked(t *testing.T) {
 		if resp.Diagnostics.HasError() {
 			t.Fatalf("delete: %v", resp.Diagnostics)
 		}
-		if want := "keepPublicIp=" + map[bool]string{true: "true", false: "false"}[keep]; !strings.Contains(p.deleteURI, want) {
-			t.Errorf("delete %q, want %s", p.deleteURI, want)
+		// Without keep the parameter is left out: an explicit false would drop a reservation made in the panel.
+		if got := strings.Contains(p.deleteURI, "keepPublicIp=true"); got != keep || strings.Contains(p.deleteURI, "keepPublicIp=false") {
+			t.Errorf("delete %q with keep=%v", p.deleteURI, keep)
 		}
 	}
 }
@@ -201,5 +204,54 @@ func TestLbValidateConfig_FrontendOnlySettings(t *testing.T) {
 	r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg}}, &resp)
 	if n := len(resp.Diagnostics.Errors()); n != 3 {
 		t.Errorf("want three errors for a node pool load balancer, got %v", resp.Diagnostics)
+	}
+}
+
+// Changing only keep_public_ip_on_destroy sends nothing to the panel.
+func TestLbUpdate_KeepOnlyChangeSendsNothing(t *testing.T) {
+	p := &lbFeaturePanel{reportsProxy: true}
+	r := &LbResource{c: p.client(t)}
+	base := map[string]tftypes.Value{"id": nirNum(9), "source": nirStr(client.LbSourceFrontend), "region": nirStr("TEST"),
+		"project_tag": nirStr("proj"), "status": nirStr("SUCCESS"), "date_created": nirStr("2026-12-09")}
+	st, sr := lbValue(t, r, base)
+	base["keep_public_ip_on_destroy"] = tftypes.NewValue(tftypes.Bool, true)
+	pl, _ := lbValue(t, r, base)
+	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sr.Schema, Raw: st}}
+	r.Update(context.Background(), resource.UpdateRequest{State: tfsdk.State{Schema: sr.Schema, Raw: st}, Plan: tfsdk.Plan{Schema: sr.Schema, Raw: pl}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", resp.Diagnostics)
+	}
+	var m LbResourceModel
+	resp.State.Get(context.Background(), &m)
+	if !m.KeepPublicIPOnDestroy.ValueBool() {
+		t.Errorf("keep_public_ip_on_destroy not recorded: %+v", m)
+	}
+}
+
+func TestOnlyRecordedSettingsChange(t *testing.T) {
+	r := &LbResource{}
+	st, _ := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9)})
+	keep, _ := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9), "keep_public_ip_on_destroy": tftypes.NewValue(tftypes.Bool, true), "reserved_ip_pool_id": nirNum(4)})
+	renamed, _ := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9), "name": nirStr("other")})
+	proxy, _ := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9), "proxy_protocol": tftypes.NewValue(tftypes.Bool, true)})
+	unknown, _ := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9), "status": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)})
+	if !onlyRecordedSettingsChange(st, keep) {
+		t.Error("keep/reserved only must not reconfigure")
+	}
+	for name, v := range map[string]tftypes.Value{"name": renamed, "proxy": proxy, "unknown": unknown} {
+		if onlyRecordedSettingsChange(st, v) {
+			t.Errorf("%s change must reconfigure", name)
+		}
+	}
+}
+
+func TestLbValidateConfig_ProxyProtocolNeedsTCP(t *testing.T) {
+	r := &LbResource{}
+	_, sr := schemaObjectType(t, r)
+	cfg, _ := lbValue(t, r, map[string]tftypes.Value{"protocol": nirStr("UDP"), "proxy_protocol": tftypes.NewValue(tftypes.Bool, true)})
+	resp := resource.ValidateConfigResponse{}
+	r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg}}, &resp)
+	if len(resp.Diagnostics.Errors()) != 1 {
+		t.Errorf("want the TCP-only error, got %v", resp.Diagnostics)
 	}
 }

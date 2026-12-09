@@ -23,12 +23,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
@@ -276,20 +278,30 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 			},
 			"proxy_protocol": schema.BoolAttribute{
 				MarkdownDescription: "Send the PROXY protocol (v1) header to the backends, so they see the client's address. " +
-					"Load balancers with `backend_group.vm_ids` only; requires a panel that supports it. Default `false`.",
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(false),
+					"TCP load balancers with `backend_group.vm_ids` only; requires a panel that supports it. " +
+					"Omitted, the load balancer keeps what it has (off for a new one).",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"reserved_ip_pool_id": schema.Int64Attribute{
 				MarkdownDescription: "ID of a public IP kept from a deleted load balancer (`keep_public_ip_on_destroy`) to give this " +
 					"external load balancer instead of a new one. Load balancers with `backend_group.vm_ids` only. Changing it forces a new resource.",
-				Optional:      true,
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
+					func(_ context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
+						// The panel does not report it: after an import, or an upgrade from a provider
+						// without it, the state has none and the load balancer is not new.
+						resp.RequiresReplace = !req.StateValue.IsNull()
+					},
+					"Changing a recorded value forces a new resource.",
+					"Changing a recorded value forces a new resource.",
+				)},
 			},
 			"keep_public_ip_on_destroy": schema.BoolAttribute{
 				MarkdownDescription: "Keep the public IP when the load balancer is destroyed, reserved for a later load balancer " +
-					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the IP is released.",
+					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the panel's " +
+					"default (the IP is released unless it was reserved in the panel).",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -537,8 +549,16 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 
 	wantProxy := plan.ProxyProtocol.ValueBool()
 	r.applyServerState(&plan, resultLB, region, projectTag)
+	if wantProxy && resultLB != nil && resultLB.ProxyProtocol == nil {
+		// An error would taint the load balancer, and every apply would build it again only to
+		// fail the same way. It is kept as planned; the next refresh reads it back as off, and the
+		// update that follows reports the panel's lack of support.
+		plan.ProxyProtocol = types.BoolValue(true)
+		resp.Diagnostics.AddAttributeWarning(path.Root("proxy_protocol"), "PROXY protocol is not supported by the panel",
+			"The load balancer was created, but the panel does not support the PROXY protocol yet, so the backends get no "+
+				"PROXY header. Set proxy_protocol = false, or apply again once the panel supports it.")
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	requireProxySupport(wantProxy, resultLB, &resp.Diagnostics)
 
 	if waitErr != nil {
 		resp.Diagnostics.AddError(
@@ -599,6 +619,13 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		return
 	}
 
+	if onlyRecordedSettingsChange(req.State.Raw, req.Plan.Raw) {
+		// keep_public_ip_on_destroy, reserved_ip_pool_id (after an import) and timeouts mean
+		// nothing to the running load balancer; a configure would rebuild its ports for nothing.
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return
+	}
+
 	opts := r.optsFromState(state.Region, state.ProjectTag)
 	id := state.ID.ValueInt64()
 	source := state.Source.ValueString()
@@ -637,8 +664,10 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 			return
 		}
 		wire.Backends = backends
-		proxy := plan.ProxyProtocol.ValueBool()
-		wire.ProxyProtocol = &proxy
+		if !plan.ProxyProtocol.IsUnknown() && !plan.ProxyProtocol.Equal(state.ProxyProtocol) {
+			proxy := plan.ProxyProtocol.ValueBool()
+			wire.ProxyProtocol = &proxy
+		}
 		tflog.Debug(ctx, "Configuring frontend load balancer", map[string]any{
 			"id":       id,
 			"name":     wire.Name,
@@ -690,7 +719,7 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		if projectTag == "" {
 			projectTag = r.c.ProjectTag
 		}
-		wantProxy := plan.ProxyProtocol.ValueBool()
+		wantProxy := wire.ProxyProtocol != nil && *wire.ProxyProtocol
 		r.applyServerState(&plan, resultLB, region, projectTag)
 		requireProxySupport(wantProxy, resultLB, &resp.Diagnostics)
 		// Preserve prior date_created — panel-main's configure endpoint resets it
@@ -735,8 +764,11 @@ func (r *LbResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		del = func() error { return r.c.DeleteLoadBalancerCCM(ctx, id, opts) }
 	case client.LbSourceFrontend, "":
 		// "" handles legacy imports where Source was never populated; default to frontend.
-		keep := data.KeepPublicIPOnDestroy.ValueBool()
-		del = func() error { return r.c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, keep, opts) }
+		if data.KeepPublicIPOnDestroy.ValueBool() {
+			del = func() error { return r.c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, opts) }
+		} else {
+			del = func() error { return r.c.DeleteLoadBalancerFrontend(ctx, id, opts) }
+		}
 	default:
 		resp.Diagnostics.AddError(
 			"Unknown load balancer source",
@@ -1145,8 +1177,32 @@ func (r *LbResource) ValidateConfig(ctx context.Context, req resource.ValidateCo
 				"keep_public_ip_on_destroy applies to load balancers with backend_group.vm_ids only.")
 		}
 	}
+	if cfg.ProxyProtocol.ValueBool() && !cfg.Protocol.IsUnknown() && !cfg.Protocol.IsNull() && !strings.EqualFold(cfg.Protocol.ValueString(), "TCP") {
+		resp.Diagnostics.AddAttributeError(path.Root("proxy_protocol"), "Only for a TCP load balancer",
+			"The PROXY protocol header is sent over TCP only; remove proxy_protocol or set protocol = \"TCP\".")
+	}
 	if !cfg.ReservedIPPoolID.IsNull() && cfg.Type.ValueString() == client.LbTypeInternal {
 		resp.Diagnostics.AddAttributeError(path.Root("reserved_ip_pool_id"), "Only for an external load balancer",
 			"An internal load balancer has no public IP; remove reserved_ip_pool_id or set type = \"external\".")
 	}
+}
+
+// onlyRecordedSettingsChange reports whether plan differs from state in nothing but the settings the
+// running load balancer does not have: keep_public_ip_on_destroy, reserved_ip_pool_id and timeouts.
+// A value the plan leaves unknown counts as a change.
+func onlyRecordedSettingsChange(state, plan tftypes.Value) bool {
+	var st, pl map[string]tftypes.Value
+	if state.As(&st) != nil || plan.As(&pl) != nil {
+		return false
+	}
+	for k, v := range pl {
+		switch k {
+		case "keep_public_ip_on_destroy", "reserved_ip_pool_id", "timeouts":
+			continue
+		}
+		if !v.IsFullyKnown() || !v.Equal(st[k]) {
+			return false
+		}
+	}
+	return true
 }
