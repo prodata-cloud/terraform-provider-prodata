@@ -46,8 +46,8 @@ func k8sGatewayAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "The VM or router the nodes route through, as `prodata_gateway_candidates` lists it for " +
 				"`network_id`. Newer panels only, and only for a Kubernetes version the region offers with it (checked " +
 				"before the order). The region and project must be the API key's current ones. Applied when the cluster " +
-				"is created, and on a `kubernetes_version` change made together with a change of this block; changed " +
-				"alone, it is only recorded. Omitted, the panel picks the network's router.",
+				"is created, and on a `kubernetes_version` change made together with a change of this block; a change " +
+				"without a version change is refused. Omitted, the panel picks the network's router.",
 			Optional: true,
 			Attributes: map[string]schema.Attribute{
 				"type": schema.StringAttribute{
@@ -90,12 +90,12 @@ func k8sGatewayAttributes() map[string]schema.Attribute {
 		"reserved_ip_pool_id": schema.Int64Attribute{
 			MarkdownDescription: "ID of a public IP kept from a deleted cluster or load balancer (`keep_public_ip_on_destroy`) " +
 				"for this cluster's public endpoint. Requires `public_endpoint_enabled`. The panel does not report it, so " +
-				"setting it on an imported cluster only records it; changing a recorded value forces a new resource.",
+				"setting it on an imported cluster, or removing it, only records that; changing it to another IP forces a new resource.",
 			Optional:   true,
 			Validators: []validator.Int64{int64validator.AtLeast(1)},
 			PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
 				func(_ context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
-					resp.RequiresReplace = !req.StateValue.IsNull()
+					resp.RequiresReplace = !req.StateValue.IsNull() && !req.PlanValue.IsNull()
 				},
 				"Changing a recorded value forces a new resource.",
 				"Changing a recorded value forces a new resource.",
@@ -103,8 +103,10 @@ func k8sGatewayAttributes() map[string]schema.Attribute {
 		},
 		"keep_public_ip_on_destroy": schema.BoolAttribute{
 			MarkdownDescription: "Keep the public IP when the cluster is destroyed, reserved for a later cluster or load " +
-				"balancer (`reserved_ip_pool_id`). Default `false`: the panel's default, which releases the IP unless it " +
-				"was reserved in the panel. Changing it alone sends nothing to the panel.",
+				"balancer (`reserved_ip_pool_id`). Default `false`: the IP is released, also one the cluster was given " +
+				"through `reserved_ip_pool_id` (set it to `true` to keep that IP across a replacement). Without " +
+				"`reserved_ip_pool_id`, `false` leaves a reservation made in the panel as it is. Changing it alone sends " +
+				"nothing to the panel.",
 			Optional: true,
 			Computed: true,
 			Default:  booldefault.StaticBool(false),
@@ -173,6 +175,41 @@ func selectedGatewayObject(g *client.SelectedGateway) types.Object {
 	}
 	return types.ObjectValueMust(k8sSelectedGatewayAttrTypes(), map[string]attr.Value{
 		"network_id": types.Int64Value(g.NetworkID), "type": types.StringValue(g.Type), "id": types.Int64Value(g.ID),
-		"interface_id": types.Int64Value(g.InterfaceID), "address": types.StringValue(g.Address), "name": types.StringValue(g.Name),
+		"interface_id": types.Int64Value(g.InterfaceID), "address": types.StringValue(g.Address), "name": nullIfEmpty(g.Name),
 	})
+}
+
+func nullIfEmpty(s string) types.String {
+	if s == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(s)
+}
+
+// sameGateway reports whether a gateway_selection names the gateway the cluster was ordered with.
+func sameGateway(sel *client.ClusterGatewaySelection, g *client.SelectedGateway) bool {
+	return sel != nil && g != nil && sel.Type == g.Type && sel.ID == g.ID && sel.InterfaceID == g.InterfaceID && sel.ExpectedAddress == g.Address
+}
+
+// planGatewayChange refuses a gateway_selection change that would only be recorded: the nodes move
+// to another gateway only with a version upgrade, and a selection recorded without one would never
+// be sent (an upgrade sends a selection only when it changes). Adding the selection a cluster was
+// ordered with, as after an import, is only recorded; removing one changes nothing on the cluster.
+func (r *K8sClusterResource) planGatewayChange(ctx context.Context, plan, state K8sClusterModel, versionChanged bool, diags *diag.Diagnostics) {
+	if versionChanged || plan.GatewaySelection.IsNull() || plan.GatewaySelection.IsUnknown() || plan.GatewaySelection.Equal(state.GatewaySelection) {
+		return
+	}
+	sel := k8sGatewaySelection(ctx, plan.GatewaySelection, diags)
+	if sel == nil {
+		return
+	}
+	if state.GatewaySelection.IsNull() && !state.ID.IsNull() && state.ID.ValueInt64() > 0 {
+		opts := r.optsFromState(state.Region, state.ProjectTag)
+		if cfg, err := r.c.GetClusterNetworkConfiguration(ctx, state.ID.ValueInt64(), opts); err == nil && sameGateway(sel, cfg.SelectedGatewayAtCreation) {
+			return
+		}
+	}
+	diags.AddAttributeError(path.Root("gateway_selection"), "The gateway changes only with a version upgrade",
+		"A cluster's nodes move to another gateway only when kubernetes_version changes in the same apply. Change "+
+			"kubernetes_version together with gateway_selection, or keep gateway_selection as it was.")
 }

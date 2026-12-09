@@ -702,11 +702,7 @@ func (r *K8sClusterResource) ModifyPlan(ctx context.Context, req resource.Modify
 	r.planNodeIPRange(ctx, cfg, plan, &state, &resp.Diagnostics)
 
 	versionChanged := !plan.KubernetesVersion.Equal(state.KubernetesVersion)
-	if !plan.GatewaySelection.Equal(state.GatewaySelection) && !versionChanged && !plan.GatewaySelection.IsNull() {
-		resp.Diagnostics.AddAttributeWarning(path.Root("gateway_selection"), "The gateway changes only with a version upgrade",
-			"A cluster's nodes move to another gateway only when kubernetes_version changes in the same apply. "+
-				"This change is recorded; the nodes keep their current gateway until then.")
-	}
+	r.planGatewayChange(ctx, plan, state, versionChanged, &resp.Diagnostics)
 	hardwareChanged := !plan.MasterFlavorID.Equal(state.MasterFlavorID) || !plan.ControlPlaneSize.Equal(state.ControlPlaneSize)
 	if hardwareChanged {
 		resp.Diagnostics.AddWarning("Control-plane resizing uses a gradual replacement", "Changing the selected master flavor rolls control-plane machines one at a time while the cluster keeps its ID, requiring capacity and one spare node IP for a surge machine. The update requires a compatible panel and Kubernetes service. Disk shrinking is refused.")
@@ -1360,9 +1356,14 @@ func (r *K8sClusterResource) Delete(ctx context.Context, req resource.DeleteRequ
 			resp.Diagnostics.AddError("Durable Cluster Deletion API Required", err.Error())
 			return
 		}
+		// Without the parameter the panel leaves the IP's reservation as it is, which would keep one
+		// the cluster was given through reserved_ip_pool_id: that is released explicitly.
 		del := r.c.DeleteCluster
-		if data.KeepPublicIPOnDestroy.ValueBool() {
+		switch {
+		case data.KeepPublicIPOnDestroy.ValueBool():
 			del = r.c.DeleteClusterKeepingIP
+		case !data.ReservedIPPoolID.IsNull():
+			del = r.c.DeleteClusterReleasingIP
 		}
 		if err := del(ctx, id, opts); err != nil {
 			resp.Diagnostics.AddError("Unable to delete Kubernetes cluster", client.KuberErrorDetail(err))

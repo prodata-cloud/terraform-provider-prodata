@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -185,5 +186,76 @@ func TestClusterDelete_KeepsThePublicIPWhenAsked(t *testing.T) {
 		if got := strings.Contains(deleteURI, "keepPublicIp=true"); got != keep || strings.Contains(deleteURI, "keepPublicIp=false") {
 			t.Errorf("delete %q with keep=%v", deleteURI, keep)
 		}
+	}
+}
+
+// A cluster given a reserved IP releases it on destroy unless told to keep it: without the
+// parameter the panel would leave it reserved.
+func TestClusterDelete_ReleasesAReservedIP(t *testing.T) {
+	var deleteURI string
+	c := protectionClient(t, func(w http.ResponseWriter, q *http.Request) {
+		switch {
+		case strings.HasSuffix(q.URL.Path, "/deletion/capabilities"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"contract": "cluster-deletion-v1",
+				"canonicalIdResume": true, "reserveBeforeSubmit": true, "recoverableSubmission": true, "uidPinnedDelete": true}})
+		case strings.Contains(q.URL.Path, "/deleteCluster/"):
+			deleteURI = q.URL.RequestURI()
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": 0, "data": nil})
+		default:
+			data := map[string]any{"id": 313, "name": "cluster", "status": map[string]any{"name": "SUCCESS"}}
+			if deleteURI != "" {
+				data["status"] = map[string]any{"name": "DELETED"}
+				data["deletionContract"], data["deletionVerified"], data["deletionOperationUuid"] = "cluster-deletion-v1", true, "11111111-1111-4111-8111-111111111111"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": 0, "data": data})
+		}
+	})
+	state := clusterDeletionState(t)
+	state.SetAttribute(context.Background(), path.Root("keep_public_ip_on_destroy"), types.BoolValue(false))
+	state.SetAttribute(context.Background(), path.Root("reserved_ip_pool_id"), types.Int64Value(55))
+	deleted := resource.DeleteResponse{State: state}
+	(&K8sClusterResource{c: c}).Delete(context.Background(), resource.DeleteRequest{State: state}, &deleted)
+	if deleted.Diagnostics.HasError() || !strings.Contains(deleteURI, "keepPublicIp=false") {
+		t.Fatalf("delete %q: %v", deleteURI, deleted.Diagnostics)
+	}
+}
+
+// A gateway change without a version upgrade would only be recorded and then never sent: it is
+// refused, except for adding the very gateway the cluster was ordered with (after an import).
+func TestClusterPlan_GatewayChangeNeedsAnUpgrade(t *testing.T) {
+	c, p := newCredPanel(t)
+	p.selected = map[string]any{"networkId": 7, "type": "ROUTER", "id": 41, "interfaceId": 9, "address": "10.0.0.1", "name": "edge"}
+	r := &K8sClusterResource{c: c}
+	obj := func(v tftypes.Value) types.Object {
+		t.Helper()
+		var m K8sClusterModel
+		_, sch := k8sObjType(t)
+		st := tfsdk.State{Schema: sch, Raw: k8sRaw(t, map[string]tftypes.Value{"gateway_selection": v})}
+		if d := st.Get(context.Background(), &m); d.HasError() {
+			t.Fatal(d)
+		}
+		return m.GatewaySelection
+	}
+	base := K8sClusterModel{ID: types.Int64Value(313), Region: types.StringValue("TEST"), ProjectTag: types.StringValue("proj")}
+	for _, tc := range []struct {
+		name        string
+		state, plan tftypes.Value
+		upgrade     bool
+		refused     bool
+	}{
+		{"another gateway", k8sGatewayValue("ROUTER", 41, 9, "10.0.0.1"), k8sGatewayValue("VM", 3, 4, "10.0.0.2"), false, true},
+		{"another gateway with an upgrade", k8sGatewayValue("ROUTER", 41, 9, "10.0.0.1"), k8sGatewayValue("VM", 3, 4, "10.0.0.2"), true, false},
+		{"the ordered gateway after an import", tftypes.NewValue(k8sGatewayTFType, nil), k8sGatewayValue("ROUTER", 41, 9, "10.0.0.1"), false, false},
+		{"another gateway after an import", tftypes.NewValue(k8sGatewayTFType, nil), k8sGatewayValue("VM", 3, 4, "10.0.0.2"), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, plan := base, base
+			state.GatewaySelection, plan.GatewaySelection = obj(tc.state), obj(tc.plan)
+			var diags diag.Diagnostics
+			r.planGatewayChange(context.Background(), plan, state, tc.upgrade, &diags)
+			if diags.HasError() != tc.refused {
+				t.Errorf("refused=%v, want %v: %v", diags.HasError(), tc.refused, diags)
+			}
+		})
 	}
 }

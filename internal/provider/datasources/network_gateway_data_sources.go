@@ -119,7 +119,7 @@ func (d *GatewayCandidatesDataSource) Read(ctx context.Context, req datasource.R
 	}
 	list, err := d.client.ListGatewayCandidates(ctx, data.NetworkID.ValueInt64(), data.Type.ValueString(), scopeOpts(data.Region, data.ProjectTag))
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to List Gateway Candidates", err.Error())
+		resp.Diagnostics.AddError("Unable to List Gateway Candidates", unsupportedHint(err))
 		return
 	}
 	data.Candidates = make([]gatewayCandidateModel, 0, len(list))
@@ -192,11 +192,19 @@ func (d *LocalNetworkConnectivityDataSource) Read(ctx context.Context, req datas
 	}
 	c, err := d.client.GetLocalNetworkConnectivity(ctx, data.NetworkID.ValueInt64(), scopeOpts(data.Region, data.ProjectTag))
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to Read Network Connectivity", err.Error())
+		resp.Diagnostics.AddError("Unable to Read Network Connectivity", unsupportedHint(err))
 		return
 	}
 	data.RouterConnected = types.BoolValue(c.RouterConnected)
 	data.RouterHasPublicIP = types.BoolValue(c.RouterHasPublicIP)
 	data.InternetEnabled = types.BoolValue(c.InternetEnabled)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// unsupportedHint explains a 404, which is also how a panel without the endpoint answers.
+func unsupportedHint(err error) string {
+	if client.IsNotFound(err) {
+		return err.Error() + ". Either the network does not exist in this region and project, or the panel does not support this data source yet."
+	}
+	return err.Error()
 }

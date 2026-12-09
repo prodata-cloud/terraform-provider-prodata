@@ -118,6 +118,7 @@ var kuberRequests = map[string]string{
 	"ListClusters":                    "GET /api/kubernetes/getClusters",
 	"DeleteCluster":                   "POST /api/kubernetes/deleteCluster/%d",
 	"DeleteClusterKeepingIP":          "POST /api/kubernetes/deleteCluster/%d?keepPublicIp=true",
+	"DeleteClusterReleasingIP":        "POST /api/kubernetes/deleteCluster/%d?keepPublicIp=false",
 	"UpdateClusterVersionWithGateway": "POST /api/kubernetes/updateClusterKuberVersion/%d?version=%s",
 	"UpdateClusterVersion":            "POST /api/kubernetes/updateClusterKuberVersion/%d?version=%s",
 	"UpdateMasterConfig":              "PATCH /api/kubernetes/updateMasterNodeConfig",
