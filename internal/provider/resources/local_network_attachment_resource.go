@@ -303,7 +303,7 @@ func (r *LocalNetworkAttachmentResource) Create(ctx context.Context, req resourc
 		return
 	}
 	if data.RebootAfterAttach.ValueBool() && reserved.RequiresRestart {
-		if err := r.client.RequireVmPowerOperations(ctx, vmID, opts); err != nil {
+		if err := requireRestartProtocol(ctx, r.client, vmID, opts); err != nil {
 			resp.Diagnostics.AddError("Automatic VM Restart Unavailable", err.Error()+" The interface remains reserved; no physical attachment was submitted.")
 			return
 		}

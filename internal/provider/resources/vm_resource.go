@@ -1313,7 +1313,7 @@ func (r *VmResource) stopIfRunning(ctx context.Context, vmID int64, opts *client
 	if vm.Status != "RUNNING" {
 		return false, nil
 	}
-	if err := r.client.RequireVmPowerOperations(ctx, vmID, opts); err != nil {
+	if err := requireRestartProtocol(ctx, r.client, vmID, opts); err != nil {
 		return false, fmt.Errorf("automatic restart is unavailable: %w", err)
 	}
 

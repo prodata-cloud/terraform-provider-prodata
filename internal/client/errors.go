@@ -33,6 +33,28 @@ func (e *APIError) HasCode(code int) bool {
 	return false
 }
 
+// Console operation codes of newer panels (all three say what became of the request):
+//   - OperationStillRunning (HTTP 503): the operation was accepted and is still being carried out;
+//     sending it again would start a second one.
+//   - OperationRefused (HTTP 409): the operation was refused and nothing was changed.
+//   - ProtocolUnavailable (HTTP 503): a protocol the operation needs is switched off or not
+//     supported in the region; nothing was changed.
+const (
+	OperationStillRunningCode = 366870
+	OperationRefusedCode      = 366871
+	ProtocolUnavailableCode   = 366872
+)
+
+// IsOperationStillRunning reports the panel's "accepted, still running" answer.
+func IsOperationStillRunning(err error) bool { return IsAPIError(err, OperationStillRunningCode) }
+
+// IsOperationRefused reports the panel's "refused, nothing changed" answer.
+func IsOperationRefused(err error) bool { return IsAPIError(err, OperationRefusedCode) }
+
+// IsProtocolUnavailable reports that a protocol the request needs is switched off in the region.
+// Nothing was changed: it is a final answer, not an unknown outcome.
+func IsProtocolUnavailable(err error) bool { return IsAPIError(err, ProtocolUnavailableCode) }
+
 // IsAPIError reports whether err is (or wraps) an APIError with the given code.
 func IsAPIError(err error, code int) bool {
 	var apiErr *APIError

@@ -24,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var (
@@ -195,8 +196,8 @@ func (r *VmGatewayResource) Create(ctx context.Context, req resource.CreateReque
 	data.InterfaceID = types.Int64Null()
 	data.GuestOwnedGateway = types.StringNull()
 	data.GuestConfigurationApplied = types.BoolValue(false)
-	if err := r.client.RequireGatewayOperations(ctx, data.VmID.ValueInt64(), r.opts(&data)); err != nil {
-		resp.Diagnostics.AddError("Recoverable Gateway Operations Unavailable", err.Error())
+	if err := r.client.RequireGatewayOperations(ctx, data.VmID.ValueInt64(), r.opts(&data)); err != nil && !r.legacyGatewayAllowed(&data, err) {
+		resp.Diagnostics.AddError("Recoverable Gateway Operations Unavailable", gatewayUnavailableDetail(&data, err))
 		return
 	}
 	if data.ConfigureGuest.ValueBool() {
@@ -702,7 +703,12 @@ func (r *VmGatewayResource) apply(ctx context.Context, data *VmGatewayResourceMo
 	var diags diag.Diagnostics
 	vmID := data.VmID.ValueInt64()
 	if err := r.client.RequireGatewayOperations(ctx, vmID, r.opts(data)); err != nil {
-		diags.AddError("Recoverable Gateway Operations Unavailable", err.Error())
+		if r.legacyGatewayAllowed(data, err) {
+			tflog.Warn(ctx, "Recoverable gateway operations are switched off in this region; changing the gateway the plain way",
+				map[string]any{"vm_id": vmID})
+			return r.applyLegacy(ctx, data, change)
+		}
+		diags.AddError("Recoverable Gateway Operations Unavailable", gatewayUnavailableDetail(data, err))
 		return nil, diags
 	}
 	if gatewayOperationPending(data) {
@@ -937,4 +943,111 @@ func (r *VmGatewayResource) submitPlatformOperation(ctx context.Context, data *V
 	}
 	data.PlatformOperationStatus = types.StringValue("SUCCESS")
 	return out.Result, nil
+}
+
+// legacyGatewayAllowed: a region with recoverable gateway operations switched off (366872) still
+// takes the plain gateway write (PUT /vms/{id}/gateway) the provider used before them, as long as
+// the guest is not to be configured (which only the recoverable protocol does) and no known
+// operation of ours is still open.
+func (r *VmGatewayResource) legacyGatewayAllowed(data *VmGatewayResourceModel, err error) bool {
+	return client.IsProtocolUnavailable(err) && !data.ConfigureGuest.ValueBool() && !gatewayOperationPending(data)
+}
+
+func gatewayUnavailableDetail(data *VmGatewayResourceModel, err error) string {
+	if client.IsProtocolUnavailable(err) && data.ConfigureGuest.ValueBool() {
+		return "Guest network configuration is not available in this region yet: the panel has the recoverable " +
+			"gateway protocol switched off. Set configure_guest = false to change only the platform gateway. " + err.Error()
+	}
+	return err.Error()
+}
+
+// applyLegacy changes the gateway with the plain write: a dry run for the forecast, then the write,
+// with the VM stopped around it when it runs.
+func (r *VmGatewayResource) applyLegacy(ctx context.Context, data *VmGatewayResourceModel, change client.ChangeVmGatewayRequest) (*client.ChangedVmGateway, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	vmID, opts := data.VmID.ValueInt64(), r.opts(data)
+	forecast, err := r.client.ChangeVmGateway(ctx, vmID, change, true, opts)
+	if err != nil {
+		diags.AddError("Unable to Check VM Gateway", err.Error())
+		return nil, diags
+	}
+	data.InterfaceID = types.Int64Value(forecast.InterfaceID)
+	if change.ExpectedInterfaceID == nil {
+		change.ExpectedInterfaceID = &forecast.InterfaceID
+	}
+	if forecast.PreviousGatewayOnAnotherInterface {
+		diags.AddWarning("The VM default route will move", "The current default gateway is on another interface. Setting this gateway moves the route to the selected local interface.")
+	}
+	if forecast.RequiresGuestConfiguration {
+		diags.AddWarning("Guest network needs configuration", "The VM has no cloud-init; configure its default gateway inside the guest as well.")
+	}
+	if !forecast.Changed {
+		actual, readErr := r.client.GetVmGateway(ctx, vmID, change.NetworkID, opts)
+		if readErr != nil {
+			diags.AddError("Unable to Read VM Gateway", readErr.Error())
+			return nil, diags
+		}
+		if actual.InterfaceID != forecast.InterfaceID || actual.Pending ||
+			(!change.Clear && (actual.Gateway == nil || *actual.Gateway != *change.Gateway)) ||
+			(change.Clear && actual.Gateway != nil && change.ExpectedGateway != nil && *actual.Gateway == *change.ExpectedGateway) {
+			diags.AddError("VM gateway changed during the check", "The selected interface or its gateway changed during preflight. Run apply again.")
+			return nil, diags
+		}
+		if !actual.ReconcileRequired {
+			return forecast, diags
+		}
+	}
+	var applied *client.ChangedVmGateway
+	write := func(writeCtx context.Context) error {
+		var writeErr error
+		applied, writeErr = r.client.ChangeVmGateway(writeCtx, vmID, change, false, opts)
+		return writeErr
+	}
+	cycle, cycleErr := restartRunningVMWith(ctx, r.client, vmID, opts, r.pollInterval(), write)
+	if cycle.hookRan && cycle.hookErr != nil {
+		detail := cycle.hookErr.Error()
+		if cycleErr != nil {
+			data.RestartPending = types.BoolValue(true)
+			detail += "; starting the VM again: " + cycleErr.Error() +
+				". Untaint this resource if Terraform tainted it, and apply again to recover the VM."
+		} else {
+			detail += "; the VM was started again"
+		}
+		diags.AddError("Unable to Change VM Gateway", detail)
+		return nil, diags
+	}
+	if cycle.hookSkipped || errors.Is(cycleErr, errHookTimeShort) {
+		detail := "The gateway was not changed. Increase the operation timeout and apply again."
+		if cycle.hookSkipped && cycleErr == nil {
+			detail += " The VM was started again."
+		} else if cycleErr != nil {
+			if cycle.hookSkipped {
+				data.RestartPending = types.BoolValue(true)
+				detail += " Restore the VM and apply again; untaint the resource first if needed."
+			}
+			detail += " " + cycleErr.Error()
+		}
+		diags.AddError("Not enough time to change VM gateway", detail)
+		return nil, diags
+	}
+	if cycle.hookRan {
+		if cycleErr != nil {
+			data.RestartPending = types.BoolValue(true)
+			diags.AddError("VM gateway changed but the VM did not restart", cycleErr.Error()+". Restore the VM and apply again; for a tainted resource, untaint it before applying.")
+		}
+		return applied, diags
+	}
+	if cycleErr != nil {
+		diags.AddError("Unable to Stop VM", cycleErr.Error())
+		return nil, diags
+	}
+	if cycle.cycled {
+		diags.AddError("VM was started during the change", "The VM was started before the gateway could be changed; apply again.")
+		return nil, diags
+	}
+	if err := write(ctx); err != nil {
+		diags.AddError("Unable to Change VM Gateway", err.Error())
+		return nil, diags
+	}
+	return applied, diags
 }

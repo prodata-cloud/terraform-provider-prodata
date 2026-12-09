@@ -90,7 +90,24 @@ func inconclusive(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return true
 	}
+	// A protocol switched off in the region and a refusal both say that nothing was changed.
+	if apiErr.HasCode(client.ProtocolUnavailableCode) || apiErr.HasCode(client.OperationRefusedCode) {
+		return false
+	}
 	return apiErr.HasCode(627) || apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == http.StatusTooManyRequests
+}
+
+// requireRestartProtocol checks that the panel restarts the VM the recoverable way. Where the region
+// has that protocol switched off (366872), the panel stops and starts a VM the plain way it did before
+// the protocol existed, so the restart goes on that way, without the protocol's recovery guarantees.
+func requireRestartProtocol(ctx context.Context, c *client.Client, vmID int64, opts *client.RequestOpts) error {
+	err := c.RequireVmPowerOperations(ctx, vmID, opts)
+	if client.IsProtocolUnavailable(err) {
+		tflog.Warn(ctx, "Recoverable power operations are switched off in this region; restarting the VM with a plain stop and start",
+			map[string]any{"vm_id": vmID})
+		return nil
+	}
+	return err
 }
 
 // errHookTimeShort is returned, wrapped, by a cycle that has too little time left for its hook: less
@@ -267,7 +284,7 @@ func restartRunningVMWith(ctx context.Context, c *client.Client, vmID int64, opt
 							errHookTimeShort, left.Round(time.Second), vmHookMinBudget, vmID)
 					}
 					if !powerChecked && !stopRefused {
-						if err := c.RequireVmPowerOperations(ctx, vmID, opts); err != nil {
+						if err := requireRestartProtocol(ctx, c, vmID, opts); err != nil {
 							return out, fmt.Errorf("automatic restart is unavailable: %w", err)
 						}
 						powerChecked = true

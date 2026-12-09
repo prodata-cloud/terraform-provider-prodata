@@ -168,7 +168,7 @@ func (r *PublicIPAttachmentResource) Create(ctx context.Context, req resource.Cr
 			return
 		}
 		if vmIsUp(vm.Status) {
-			if err := r.client.RequireVmPowerOperations(ctx, vmID, opts); err != nil {
+			if err := requireRestartProtocol(ctx, r.client, vmID, opts); err != nil {
 				resp.Diagnostics.AddError("Automatic VM Restart Unavailable", err.Error())
 				return
 			}
