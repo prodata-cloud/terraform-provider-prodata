@@ -166,6 +166,7 @@ func (p *ProDataProvider) Resources(ctx context.Context) []func() resource.Resou
 		resources.NewVolumeResource,
 		resources.NewLocalNetworkResource,
 		resources.NewLocalNetworkAttachmentResource,
+		resources.NewRouterResource,
 		resources.NewVmGatewayResource,
 		resources.NewPublicIPResource,
 		resources.NewPublicIPAttachmentResource,
