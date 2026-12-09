@@ -149,7 +149,6 @@ func (e *lnapEnv) stored(override map[string]tftypes.Value) tftypes.Value {
 		"status":                      ephStr("LEGACY_UNVERIFIED"),
 		"region":                      ephStr("PROV-REGION"),
 		"project_tag":                 ephStr("prov-project"),
-		"allow_gateway_address":       lnapBool(false),
 		"configure_guest":             lnapBool(false),
 		"guest_configuration_applied": lnapBool(false),
 	}
@@ -163,7 +162,6 @@ func TestProviderServer_LocalNetworkAttachment_LegacyStateGetsSafeDefaultsWithou
 	e := newLnapEnv(t)
 	e.panel.has(lnapAddress)
 	legacy := e.stored(map[string]tftypes.Value{
-		"allow_gateway_address":       tftypes.NewValue(tftypes.Bool, nil),
 		"configure_guest":             tftypes.NewValue(tftypes.Bool, nil),
 		"guest_configuration_applied": tftypes.NewValue(tftypes.Bool, nil),
 	})

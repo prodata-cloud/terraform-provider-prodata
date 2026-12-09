@@ -3,16 +3,13 @@ package resources
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"terraform-provider-prodata/internal/client"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // TestVm_GuidAttributeExposed guards a regression: load balancer backends are
@@ -68,49 +65,5 @@ func TestVmCreateNameConflictNeverRenamesUnrelatedVm(t *testing.T) {
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: raw}, Config: tfsdk.Config{Schema: s, Raw: raw}}, &out)
 	if !out.Diagnostics.HasError() || creates != 1 || renames != 0 || lists != 0 {
 		t.Fatalf("creates=%d renames=%d lists=%d diag=%v", creates, renames, lists, out.Diagnostics)
-	}
-}
-
-// allow_gateway_address goes to the panel with the address it allows, and only when set.
-func TestVmCreate_SendsTheGatewayClaim(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		allow tftypes.Value
-		ip    tftypes.Value
-		want  string
-	}{
-		{"claimed", tftypes.NewValue(tftypes.Bool, true), vmStr("192.168.0.1"), `"allowGatewayAddress":true`},
-		{"not set", tftypes.NewValue(tftypes.Bool, nil), vmStr("192.168.0.5"), ""},
-		{"false", tftypes.NewValue(tftypes.Bool, false), vmStr("192.168.0.5"), ""},
-		{"without an address", tftypes.NewValue(tftypes.Bool, true), vmUnkS, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var body string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if q.Method == http.MethodPost {
-					b, _ := io.ReadAll(q.Body)
-					body = string(b)
-				}
-				w.WriteHeader(409)
-				fmt.Fprint(w, `{"success":false,"errors":[{"code":666,"message":"name conflict"}]}`)
-			}))
-			defer server.Close()
-			c, err := client.New(client.Config{APIBaseURL: server.URL, APIKeyID: "fake", APISecretKey: "fake", Region: "TEST", ProjectTag: "proj"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			planner := newVMPlanner(t)
-			s := vmSchema(t)
-			raw := planner.object(vmState().with("password", vmStr("local-test-placeholder")).with("private_ip", tc.ip).with("allow_gateway_address", tc.allow))
-			out := resource.CreateResponse{State: tfsdk.State{Schema: s, Raw: planner.object(nil)}}
-			(&VmResource{client: c}).Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: raw}, Config: tfsdk.Config{Schema: s, Raw: raw}}, &out)
-			if body == "" {
-				t.Fatalf("no create sent: %v", out.Diagnostics)
-			}
-			if got := strings.Contains(body, "allowGatewayAddress"); got != (tc.want != "") || tc.want != "" && !strings.Contains(body, tc.want) {
-				t.Errorf("body %s, want %q", body, tc.want)
-			}
-		})
 	}
 }

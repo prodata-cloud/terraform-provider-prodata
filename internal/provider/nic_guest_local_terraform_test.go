@@ -84,8 +84,8 @@ func TestNicGuestLocalTerraformLifecycle(t *testing.T) {
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 				t.Error(err)
 			}
-			if !body.AllowGatewayAddress || body.IP != "192.0.2.1" || body.NetworkID != 42 {
-				t.Errorf("gateway-address opt-in missing: %+v", body)
+			if body.IP != "192.0.2.1" || body.NetworkID != 42 {
+				t.Errorf("gateway address not requested: %+v", body)
 			}
 			if nicExists {
 				t.Error("NIC replaced during a guest-only update")
@@ -215,7 +215,6 @@ resource "prodata_local_network_attachment" "test" {
   vm_id = 7
   network_id = 42
   ip = "192.0.2.1"
-  allow_gateway_address = true
   configure_guest = true
   reboot_after_attach = false
 }
@@ -247,7 +246,6 @@ resource "prodata_vm_gateway" "test" {
 		Steps: []resource.TestStep{
 			{Config: config, ConfigPlanChecks: stable, Check: resource.ComposeTestCheckFunc(
 				resource.TestCheckResourceAttr("prodata_local_network_attachment.test", "guest_configuration_applied", "true"),
-				resource.TestCheckResourceAttr("prodata_local_network_attachment.test", "allow_gateway_address", "true"),
 				resource.TestCheckResourceAttr("prodata_vm_gateway.test", "guest_configuration_applied", "true"))},
 			{PreConfig: func() { mu.Lock(); defer mu.Unlock(); guestAddress = false; guestGateway = ptr("192.0.2.253") }, Config: config, ConfigPlanChecks: stable},
 			{Config: strings.ReplaceAll(config, "configure_guest = true", "configure_guest = false"), ConfigPlanChecks: stable},

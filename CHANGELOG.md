@@ -8,7 +8,7 @@ All notable changes to this provider are documented here. The format is based on
 
 ### Added
 
-- Local-network attachments may explicitly claim a network gateway address with `allow_gateway_address`, subject to ownership and reservation checks.
+- Local-network attachments may take the network's gateway address (`ip` set to it), subject to ownership and reservation checks.
 - `configure_guest` optionally applies and verifies persistent Linux guest NIC addresses and explicit default routes through QGA. Support is checked before network changes; unsupported guests fail without mutation. Requires a ProData Cloud API version that supports it.
 - VM backups, snapshots, backup schedules, and separate VMs restored from backups. Creation records a durable identity before submission and retains uncertain outcomes for reconciliation. Restored VM name, CPU, RAM and description update in place.
 - Security groups with ordered rules and conditional bindings to VM interfaces, using project- and region-scoped v2 APIs.
@@ -16,7 +16,7 @@ All notable changes to this provider are documented here. The format is based on
 - `prodata_kubernetes_cluster`: `gateway_selection` orders the cluster with a chosen VM or router as its nodes' gateway (checked against the panel's order capabilities first), and moves the nodes on a version upgrade made with a changed selection; `selected_gateway_at_creation` reports the ordered gateway. `keep_public_ip_on_destroy` keeps the public IP of a destroyed cluster reserved, and `reserved_ip_pool_id` gives such an IP to a new cluster.
 - Data sources `prodata_gateway_candidates` (a network's possible gateways) and `prodata_local_network_connectivity` (whether a network reaches the internet).
 - `client_vip` on `prodata_kubernetes_cluster` and its data source: the private cluster's client-network API address.
-- `prodata_vm.allow_gateway_address`: create a VM on its network's gateway address (a NAT, VPN or firewall VM), as the console allows. The platform refuses the gateway address unless asked for it explicitly.
+- `prodata_vm`: a `private_ip` equal to the network's gateway address creates the VM as the network's gateway (a NAT, VPN or firewall VM), as the console allows.
 
 ### Changed
 

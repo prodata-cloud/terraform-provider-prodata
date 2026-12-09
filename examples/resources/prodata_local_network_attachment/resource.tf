@@ -8,12 +8,11 @@ resource "prodata_local_network_attachment" "example" {
   reboot_after_attach = true
 }
 
-# Claiming the network's declared gateway address is a separate, explicit option.
+# Naming the network's declared gateway address makes the VM the network's gateway.
 # The network must belong to this project and the address must be unreserved.
 # This creates no router or default route.
 resource "prodata_local_network_attachment" "gateway_address" {
-  vm_id                 = prodata_vm.gateway.id
-  network_id            = prodata_local_network.client.id
-  ip                    = "198.51.100.1"
-  allow_gateway_address = true
+  vm_id      = prodata_vm.gateway.id
+  network_id = prodata_local_network.client.id
+  ip         = "198.51.100.1"
 }

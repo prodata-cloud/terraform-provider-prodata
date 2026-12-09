@@ -90,7 +90,6 @@ type LocalNetworkAttachmentResourceModel struct {
 	Region                    types.String   `tfsdk:"region"`
 	ProjectTag                types.String   `tfsdk:"project_tag"`
 	RebootAfterAttach         types.Bool     `tfsdk:"reboot_after_attach"`
-	AllowGatewayAddress       types.Bool     `tfsdk:"allow_gateway_address"`
 	ConfigureGuest            types.Bool     `tfsdk:"configure_guest"`
 	GuestConfigurationApplied types.Bool     `tfsdk:"guest_configuration_applied"`
 	Timeouts                  timeouts.Value `tfsdk:"timeouts"`
@@ -179,12 +178,6 @@ func (r *LocalNetworkAttachmentResource) Schema(ctx context.Context, req resourc
 				MarkdownDescription: "Whether the requested guest configuration was verified. Guest drift is reconciled by an in-place update when configure_guest is enabled.",
 				Computed:            true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
-			"allow_gateway_address": schema.BoolAttribute{
-				MarkdownDescription: "Explicitly allow the requested IP to equal this customer-owned local network's gateway address. Defaults to false. Existing claims, including platform routers and temporarily unavailable VMs, are refused. This does not configure routes or make the VM forward traffic.",
-				Optional:            true,
-				Computed:            true,
-				Default:             booldefault.StaticBool(false),
-			},
 			"reboot_after_attach": schema.BoolAttribute{
 				MarkdownDescription: "Restart the VM during `apply`, once the interface is attached, if the VM is running. " +
 					"The platform does not restart the VM when an interface is added, and whether the new interface and its address work " +
@@ -256,7 +249,7 @@ func (r *LocalNetworkAttachmentResource) Create(ctx context.Context, req resourc
 			return
 		}
 	}
-	attachReq := client.AttachLocalNetworkRequest{NetworkID: data.NetworkID.ValueInt64(), AllowGatewayAddress: data.AllowGatewayAddress.ValueBool()}
+	attachReq := client.AttachLocalNetworkRequest{NetworkID: data.NetworkID.ValueInt64()}
 	if !data.IP.IsNull() && !data.IP.IsUnknown() {
 		attachReq.IP = data.IP.ValueString()
 	}
@@ -399,9 +392,6 @@ func (r *LocalNetworkAttachmentResource) Read(ctx context.Context, req resource.
 	}
 	if data.ConfigureGuest.IsNull() {
 		data.ConfigureGuest = types.BoolValue(false)
-	}
-	if data.AllowGatewayAddress.IsNull() {
-		data.AllowGatewayAddress = types.BoolValue(false)
 	}
 
 	opts := r.buildOpts(&data)
