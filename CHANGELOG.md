@@ -4,11 +4,19 @@ All notable changes to this provider are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.32.0] - 2026-12-09
+
+New resources and load balancer settings. Everything works against the current production panel too; settings a panel does not support yet are refused or reported with an explanation.
 
 ### Added
 
-## [Unreleased]
+- `prodata_router`: routers with their local networks (on the gateway address or a chosen one), a public IP and per-network outbound internet. A Kubernetes cluster needs a router on its network on newer panels.
+- `prodata_auto_scaling_group`: auto scaling groups with their member template, sizes and CPU scaling policy. Destroy waits for the members to drain.
+- `prodata_lb`: `proxy_protocol` sends the PROXY protocol header to the backends (newer panels, TCP only; omitted, the load balancer keeps what it has). `keep_public_ip_on_destroy` keeps the public IP of a destroyed load balancer reserved, and `reserved_ip_pool_id` gives such an IP to a new external load balancer. Load balancers with `backend_group.vm_ids` only.
+
+### Changed
+
+- `prodata_local_network`, `prodata_public_ip`: a delete the panel refuses with 708 (still in use) is retried for up to four minutes, the time a just-deleted router's machine holds its networks and public IP.
 
 ## [0.31.2] - 2026-12-09
 
