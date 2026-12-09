@@ -60,6 +60,9 @@ type LoadBalancer struct {
 	Ports       []LbPort
 	Region      string
 	ProjectTag  string
+	// ProxyProtocol is whether the load balancer sends the PROXY protocol header to its backends;
+	// nil from a panel that does not report it (one that does not support it).
+	ProxyProtocol *bool
 }
 
 // LbBackend is one backend member of a load balancer. Backends are identified by
@@ -103,6 +106,10 @@ type LoadBalancerRequest struct {
 	UserNetID   int64          `json:"userNetId"`
 	Backends    []LbBackendRef `json:"backends,omitempty"`
 	Ports       []LbPortReq    `json:"ports"`
+	// ReservedIPPoolID takes the public IP of a load balancer deleted with keepPublicIp (create only).
+	ReservedIPPoolID *int64 `json:"reservedIpPoolId,omitempty"`
+	// ProxyProtocol switches the PROXY protocol header to the backends; nil leaves it as it is.
+	ProxyProtocol *bool `json:"proxyProtocol,omitempty"`
 }
 
 // CreateLoadBalancerCCMRequest is the body for the CCM create endpoint. The
@@ -133,6 +140,7 @@ type lbDTO struct {
 	Source               string         `json:"source"`
 	Region               string         `json:"region"`
 	ProjectTag           string         `json:"projectTag"`
+	ProxyProtocol        *bool          `json:"proxyProtocol"`
 }
 
 type lbStatusDTO struct {
@@ -160,19 +168,20 @@ func (d *lbDTO) toLoadBalancer() *LoadBalancer {
 	// the schema's stringvalidator.OneOf("TCP","UDP") and trigger a spurious
 	// RequiresReplace destroy+recreate on the next plan.
 	lb := &LoadBalancer{
-		ID:          d.ID,
-		Name:        d.Name,
-		Description: d.Description,
-		Type:        lbTypeFromIsPublic(d.IsPublic),
-		Source:      d.Source,
-		Status:      d.Status.Name,
-		Protocol:    strings.ToUpper(d.Protocol),
-		NetworkID:   d.UserNet,
-		PublicIP:    d.ProvisioningPublicIP,
-		PrivateIP:   d.LocalUserVip,
-		DateCreated: d.DateCreated,
-		Region:      d.Region,
-		ProjectTag:  d.ProjectTag,
+		ID:            d.ID,
+		Name:          d.Name,
+		Description:   d.Description,
+		Type:          lbTypeFromIsPublic(d.IsPublic),
+		ProxyProtocol: d.ProxyProtocol,
+		Source:        d.Source,
+		Status:        d.Status.Name,
+		Protocol:      strings.ToUpper(d.Protocol),
+		NetworkID:     d.UserNet,
+		PublicIP:      d.ProvisioningPublicIP,
+		PrivateIP:     d.LocalUserVip,
+		DateCreated:   d.DateCreated,
+		Region:        d.Region,
+		ProjectTag:    d.ProjectTag,
 	}
 	for _, b := range d.Backends {
 		lb.Backends = append(lb.Backends, LbBackend{
@@ -301,7 +310,13 @@ func (c *Client) ConfigureLoadBalancerCCM(ctx context.Context, id int64, req Loa
 // DeleteLoadBalancerFrontend deletes a Frontend-source load balancer and its
 // hidden service VMs.
 func (c *Client) DeleteLoadBalancerFrontend(ctx context.Context, id int64, opts *RequestOpts) error {
-	path := fmt.Sprintf("/api/loadbalancer/deleteLoadbalancer/%d", id)
+	return c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, false, opts)
+}
+
+// DeleteLoadBalancerFrontendKeepingIP deletes a Frontend-source load balancer; keepPublicIP keeps
+// its public IP reserved for a later load balancer (reservedIpPoolId) instead of releasing it.
+func (c *Client) DeleteLoadBalancerFrontendKeepingIP(ctx context.Context, id int64, keepPublicIP bool, opts *RequestOpts) error {
+	path := fmt.Sprintf("/api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=%t", id, keepPublicIP)
 	_, err := doLBV1[json.RawMessage](ctx, c, http.MethodPost, path, nil, opts)
 	return err
 }

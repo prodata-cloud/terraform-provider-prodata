@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -37,6 +38,7 @@ var (
 	_ resource.ResourceWithModifyPlan       = &LbResource{}
 	_ resource.ResourceWithImportState      = &LbResource{}
 	_ resource.ResourceWithConfigValidators = &LbResource{}
+	_ resource.ResourceWithValidateConfig   = &LbResource{}
 )
 
 // LbResource implements the prodata_lb resource.
@@ -64,6 +66,10 @@ type LbResourceModel struct {
 	PrivateIP    types.String         `tfsdk:"private_ip"`
 	DateCreated  types.String         `tfsdk:"date_created"`
 	Timeouts     timeouts.Value       `tfsdk:"timeouts"`
+
+	ProxyProtocol         types.Bool  `tfsdk:"proxy_protocol"`
+	ReservedIPPoolID      types.Int64 `tfsdk:"reserved_ip_pool_id"`
+	KeepPublicIPOnDestroy types.Bool  `tfsdk:"keep_public_ip_on_destroy"`
 }
 
 type LbPortModel struct {
@@ -268,6 +274,26 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 					},
 				},
 			},
+			"proxy_protocol": schema.BoolAttribute{
+				MarkdownDescription: "Send the PROXY protocol (v1) header to the backends, so they see the client's address. " +
+					"Load balancers with `backend_group.vm_ids` only; requires a panel that supports it. Default `false`.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
+			"reserved_ip_pool_id": schema.Int64Attribute{
+				MarkdownDescription: "ID of a public IP kept from a deleted load balancer (`keep_public_ip_on_destroy`) to give this " +
+					"external load balancer instead of a new one. Load balancers with `backend_group.vm_ids` only. Changing it forces a new resource.",
+				Optional:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+			},
+			"keep_public_ip_on_destroy": schema.BoolAttribute{
+				MarkdownDescription: "Keep the public IP when the load balancer is destroyed, reserved for a later load balancer " +
+					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the IP is released.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
 				Create: true,
 				Update: true,
@@ -431,6 +457,14 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 			Backends:    backends,
 			Ports:       ports,
 		}
+		if !plan.ReservedIPPoolID.IsNull() && !plan.ReservedIPPoolID.IsUnknown() {
+			pool := plan.ReservedIPPoolID.ValueInt64()
+			wire.ReservedIPPoolID = &pool
+		}
+		if plan.ProxyProtocol.ValueBool() {
+			on := true
+			wire.ProxyProtocol = &on
+		}
 		tflog.Debug(ctx, "Creating frontend load balancer", map[string]any{
 			"name":        wire.Name,
 			"region":      region,
@@ -501,8 +535,10 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 		resultLB = lb
 	}
 
+	wantProxy := plan.ProxyProtocol.ValueBool()
 	r.applyServerState(&plan, resultLB, region, projectTag)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	requireProxySupport(wantProxy, resultLB, &resp.Diagnostics)
 
 	if waitErr != nil {
 		resp.Diagnostics.AddError(
@@ -601,6 +637,8 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 			return
 		}
 		wire.Backends = backends
+		proxy := plan.ProxyProtocol.ValueBool()
+		wire.ProxyProtocol = &proxy
 		tflog.Debug(ctx, "Configuring frontend load balancer", map[string]any{
 			"id":       id,
 			"name":     wire.Name,
@@ -652,7 +690,9 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		if projectTag == "" {
 			projectTag = r.c.ProjectTag
 		}
+		wantProxy := plan.ProxyProtocol.ValueBool()
 		r.applyServerState(&plan, resultLB, region, projectTag)
+		requireProxySupport(wantProxy, resultLB, &resp.Diagnostics)
 		// Preserve prior date_created — panel-main's configure endpoint resets it
 		// to now() (LoadBalancerCoreService.java:840), which would otherwise fail
 		// Terraform's "computed output must be consistent" check during apply.
@@ -695,7 +735,8 @@ func (r *LbResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		del = func() error { return r.c.DeleteLoadBalancerCCM(ctx, id, opts) }
 	case client.LbSourceFrontend, "":
 		// "" handles legacy imports where Source was never populated; default to frontend.
-		del = func() error { return r.c.DeleteLoadBalancerFrontend(ctx, id, opts) }
+		keep := data.KeepPublicIPOnDestroy.ValueBool()
+		del = func() error { return r.c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, keep, opts) }
 	default:
 		resp.Diagnostics.AddError(
 			"Unknown load balancer source",
@@ -826,6 +867,11 @@ func (r *LbResource) applyServerState(m *LbResourceModel, lb *client.LoadBalance
 	m.DateCreated = tfutil.StringOrNull(lb.DateCreated)
 
 	m.Port = portsFromServer(lb.Ports)
+	// A panel that does not report PROXY protocol does not send it either.
+	m.ProxyProtocol = types.BoolValue(lb.ProxyProtocol != nil && *lb.ProxyProtocol)
+	if m.KeepPublicIPOnDestroy.IsNull() || m.KeepPublicIPOnDestroy.IsUnknown() {
+		m.KeepPublicIPOnDestroy = types.BoolValue(false)
+	}
 
 	// Backend group: FRONTEND populates vm_ids; CCM preserves the existing
 	// node_pool_id from state (the server does not surface it).
@@ -1064,4 +1110,43 @@ func diagsString(d diag.Diagnostics) string {
 		return "unknown error"
 	}
 	return errs[0].Summary() + ": " + errs[0].Detail()
+}
+
+// requireProxySupport fails an apply that switched PROXY protocol on against a panel that does not
+// report it: such a panel ignores the switch and the backends would get no header.
+func requireProxySupport(want bool, lb *client.LoadBalancer, diags *diag.Diagnostics) {
+	if want && lb != nil && lb.ProxyProtocol == nil {
+		diags.AddAttributeError(path.Root("proxy_protocol"), "PROXY protocol is not supported by the panel",
+			"The panel does not support the PROXY protocol for load balancers yet, so the backends get no PROXY header. "+
+				"Set proxy_protocol = false, or apply again once the panel supports it.")
+	}
+}
+
+// ValidateConfig refuses the frontend-only settings on a Kubernetes (node pool) load balancer, and a
+// reserved public IP on an internal one.
+func (r *LbResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg LbResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	nodePool := cfg.BackendGroup != nil && !cfg.BackendGroup.NodePoolID.IsNull()
+	if nodePool {
+		if cfg.ProxyProtocol.ValueBool() {
+			resp.Diagnostics.AddAttributeError(path.Root("proxy_protocol"), "Not available for a node pool load balancer",
+				"proxy_protocol applies to load balancers with backend_group.vm_ids only.")
+		}
+		if !cfg.ReservedIPPoolID.IsNull() {
+			resp.Diagnostics.AddAttributeError(path.Root("reserved_ip_pool_id"), "Not available for a node pool load balancer",
+				"reserved_ip_pool_id applies to load balancers with backend_group.vm_ids only.")
+		}
+		if cfg.KeepPublicIPOnDestroy.ValueBool() {
+			resp.Diagnostics.AddAttributeError(path.Root("keep_public_ip_on_destroy"), "Not available for a node pool load balancer",
+				"keep_public_ip_on_destroy applies to load balancers with backend_group.vm_ids only.")
+		}
+	}
+	if !cfg.ReservedIPPoolID.IsNull() && cfg.Type.ValueString() == client.LbTypeInternal {
+		resp.Diagnostics.AddAttributeError(path.Root("reserved_ip_pool_id"), "Only for an external load balancer",
+			"An internal load balancer has no public IP; remove reserved_ip_pool_id or set type = \"external\".")
+	}
 }

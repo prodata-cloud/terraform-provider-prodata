@@ -8,8 +8,7 @@ All notable changes to this provider are documented here. The format is based on
 
 ### Added
 
-- `prodata_router`: routers with their local networks (on the gateway address or a chosen one), a public IP and per-network outbound internet. A Kubernetes cluster needs a router on its network.
-- `prodata_local_network`, `prodata_public_ip`: a delete the panel refuses with 708 (still in use) is retried for up to four minutes, the time a just-deleted router's machine holds its networks and public IP.
+## [Unreleased]
 
 ## [0.31.2] - 2026-12-09
 
