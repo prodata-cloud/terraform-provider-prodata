@@ -256,9 +256,9 @@ func TestLbValidateConfig_ProxyProtocolNeedsTCP(t *testing.T) {
 	}
 }
 
-// A load balancer given a reserved IP releases it on destroy unless told to keep it: without the
-// parameter the panel would leave it reserved.
-func TestLbDelete_ReleasesAReservedIP(t *testing.T) {
+// A load balancer given a reserved IP is deleted without keepPublicIp=false: that would drop the
+// reservation, and a replacement taking the same reserved_ip_pool_id would then be refused.
+func TestLbDelete_LeavesAReservedIPReserved(t *testing.T) {
 	p := &lbFeaturePanel{}
 	r := &LbResource{c: p.client(t)}
 	st, sr := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9), "source": nirStr(client.LbSourceFrontend),
@@ -266,7 +266,7 @@ func TestLbDelete_ReleasesAReservedIP(t *testing.T) {
 	state := tfsdk.State{Schema: sr.Schema, Raw: st}
 	resp := resource.DeleteResponse{State: state}
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
-	if resp.Diagnostics.HasError() || !strings.Contains(p.deleteURI, "keepPublicIp=false") {
+	if resp.Diagnostics.HasError() || p.deleteURI == "" || strings.Contains(p.deleteURI, "keepPublicIp") {
 		t.Fatalf("delete %q: %v", p.deleteURI, resp.Diagnostics)
 	}
 }

@@ -300,9 +300,9 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 			},
 			"keep_public_ip_on_destroy": schema.BoolAttribute{
 				MarkdownDescription: "Keep the public IP when the load balancer is destroyed, reserved for a later load balancer " +
-					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the IP is " +
-					"released, also one given through `reserved_ip_pool_id` (set `true` to keep that IP across a replacement); " +
-					"without `reserved_ip_pool_id`, a reservation made in the panel is left as it is.",
+					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the platform's " +
+					"default, which releases the IP unless it is reserved (an IP taken through `reserved_ip_pool_id` stays " +
+					"reserved, so a replacement can take it again).",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -765,14 +765,12 @@ func (r *LbResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		del = func() error { return r.c.DeleteLoadBalancerCCM(ctx, id, opts) }
 	case client.LbSourceFrontend, "":
 		// "" handles legacy imports where Source was never populated; default to frontend.
-		// Without the parameter the panel leaves the IP's reservation as it is, which would keep one
-		// the load balancer was given through reserved_ip_pool_id: that is released explicitly.
-		switch {
-		case data.KeepPublicIPOnDestroy.ValueBool():
+		// Without the parameter the panel leaves a reservation as it is: an IP the load balancer was
+		// given through reserved_ip_pool_id stays reserved, so a replacement can take it again.
+		// Sending keepPublicIp=false would drop it, and the replacement's create would be refused.
+		if data.KeepPublicIPOnDestroy.ValueBool() {
 			del = func() error { return r.c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, opts) }
-		case !data.ReservedIPPoolID.IsNull():
-			del = func() error { return r.c.DeleteLoadBalancerFrontendReleasingIP(ctx, id, opts) }
-		default:
+		} else {
 			del = func() error { return r.c.DeleteLoadBalancerFrontend(ctx, id, opts) }
 		}
 	default:

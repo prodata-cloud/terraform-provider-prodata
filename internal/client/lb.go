@@ -314,14 +314,6 @@ func (c *Client) DeleteLoadBalancerFrontend(ctx context.Context, id int64, opts 
 	return err
 }
 
-// DeleteLoadBalancerFrontendReleasingIP deletes a Frontend-source load balancer and releases its
-// public IP, even one it was given reserved (reservedIpPoolId), which a delete without the
-// parameter would leave reserved.
-func (c *Client) DeleteLoadBalancerFrontendReleasingIP(ctx context.Context, id int64, opts *RequestOpts) error {
-	_, err := doLBV1[json.RawMessage](ctx, c, http.MethodPost, fmt.Sprintf("/api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=false", id), nil, opts)
-	return err
-}
-
 // DeleteLoadBalancerFrontendKeepingIP deletes a Frontend-source load balancer and keeps its public
 // IP reserved for a later load balancer (reservedIpPoolId) instead of releasing it. Without the
 // parameter (DeleteLoadBalancerFrontend) the panel leaves the IP's reservation as it is; an
