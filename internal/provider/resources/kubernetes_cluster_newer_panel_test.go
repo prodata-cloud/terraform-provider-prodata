@@ -73,7 +73,7 @@ func TestNewerPanel_CreateWithoutWriteAccessWarns(t *testing.T) {
 }
 
 func TestNewerPanel_ReadKeepsWhatThePanelNoLongerHandsOut(t *testing.T) {
-	refusals := map[string][2]any{
+	refusals := map[string]cannedReply{
 		"handed out":          {http.StatusOK, ""},
 		"not ready":           {http.StatusConflict, `{"error":409,"errMessage":"Cluster credentials are not ready","data":null}`},
 		"temporarily missing": {http.StatusServiceUnavailable, `{"error":503,"errMessage":"Cluster credentials are temporarily unavailable","data":null}`},
@@ -83,8 +83,8 @@ func TestNewerPanel_ReadKeepsWhatThePanelNoLongerHandsOut(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, panel := newCredPanel(t)
 			panel.makeNewer()
-			if reply[1] != "" {
-				panel.refuseCredentials(reply[0].(int), reply[1].(string))
+			if reply.body != "" {
+				panel.refuseCredentials(reply.status, reply.body)
 			}
 			st, _ := credStateAndPlan(t, "null", "null", true)
 			resp := resource.ReadResponse{State: st}

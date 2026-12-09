@@ -20,7 +20,7 @@ import (
 // then answers with createReply. Once recorded, pool 77 is listed and reads with poolStatus.
 type poolPanel struct {
 	mu          sync.Mutex
-	createReply [2]any
+	createReply cannedReply
 	poolStatus  string
 	refused     bool // the create is refused before anything is recorded
 	recorded    bool
@@ -53,8 +53,8 @@ func newPoolPanel(t *testing.T, p *poolPanel) *client.Client {
 			p.posts++
 			p.recorded = !p.refused
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(p.createReply[0].(int))
-			_, _ = w.Write([]byte(p.createReply[1].(string)))
+			w.WriteHeader(p.createReply.status)
+			_, _ = w.Write([]byte(p.createReply.body))
 			return
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getK8SNodePool/77":
 			data = pool
@@ -77,9 +77,7 @@ func newPoolPanel(t *testing.T, p *poolPanel) *client.Client {
 func createPool(t *testing.T, c *client.Client) resource.CreateResponse {
 	t.Helper()
 	r := &K8sNodePoolResource{c: c}
-	var sr resource.SchemaResponse
-	r.Schema(context.Background(), resource.SchemaRequest{}, &sr)
-	typ := sr.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	typ, sr := schemaObjectType(t, r)
 	vals := map[string]tftypes.Value{}
 	for k, at := range typ.AttributeTypes {
 		vals[k] = tftypes.NewValue(at, nil)
@@ -100,7 +98,7 @@ func createPool(t *testing.T, c *client.Client) resource.CreateResponse {
 const poolRecoverable = `{"success":false,"data":null,"errors":[{"code":961,"message":"Pool creation remains recoverable using request UUID 1"}]}`
 
 func TestPoolCreate_RecordedDespiteA503IsNotSentAgain(t *testing.T) {
-	p := &poolPanel{createReply: [2]any{http.StatusServiceUnavailable, poolRecoverable}, poolStatus: "SUCCESS"}
+	p := &poolPanel{createReply: cannedReply{http.StatusServiceUnavailable, poolRecoverable}, poolStatus: "SUCCESS"}
 	resp := createPool(t, newPoolPanel(t, p))
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
@@ -111,7 +109,7 @@ func TestPoolCreate_RecordedDespiteA503IsNotSentAgain(t *testing.T) {
 }
 
 func TestPoolCreate_FailedPoolEndsTheWait(t *testing.T) {
-	p := &poolPanel{createReply: [2]any{http.StatusOK, `{"error":0,"errMessage":null,"data":null}`}, poolStatus: "FAIL"}
+	p := &poolPanel{createReply: cannedReply{http.StatusOK, `{"error":0,"errMessage":null,"data":null}`}, poolStatus: "FAIL"}
 	resp := createPool(t, newPoolPanel(t, p))
 	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "FAIL") {
 		t.Fatalf("want a failed-pool error, got %v", resp.Diagnostics)
@@ -119,7 +117,7 @@ func TestPoolCreate_FailedPoolEndsTheWait(t *testing.T) {
 }
 
 func TestPoolCreate_SwitchedOffIsNotRetried(t *testing.T) {
-	p := &poolPanel{createReply: [2]any{http.StatusServiceUnavailable,
+	p := &poolPanel{createReply: cannedReply{http.StatusServiceUnavailable,
 		`{"success":false,"data":null,"errors":[{"code":503,"message":"Durable pool lifecycle is disabled until the pinned controller and all services are upgraded"}]}`}}
 	p.refused = true
 	resp := createPool(t, newPoolPanel(t, p))

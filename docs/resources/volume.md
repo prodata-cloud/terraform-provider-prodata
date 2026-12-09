@@ -9,6 +9,8 @@ description: |-
 
 Manages a ProData volume.
 
+-> **Note:** On newer panels a create can answer that the volume is reserved but still being created. The provider then waits (up to 15 minutes) for that volume to appear instead of sending the create again. If a volume with the configured name already exists, the create fails and tells you to import it (`terraform import prodata_volume.<name> <id>`); the provider does not take over an existing volume on its own.
+
 ~> **Note:** Only the `name` attribute can be updated in-place. Changing `type`, `size`, `region`, or `project_tag` will force the creation of a new volume (destroy and recreate).
 
 ## Example Usage

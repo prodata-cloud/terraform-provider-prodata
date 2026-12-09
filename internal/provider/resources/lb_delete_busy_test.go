@@ -48,9 +48,7 @@ func TestLbDelete_RetriesWhileTheBackendsAreRebuilt(t *testing.T) {
 	}
 
 	r := &LbResource{c: c}
-	var sr resource.SchemaResponse
-	r.Schema(context.Background(), resource.SchemaRequest{}, &sr)
-	typ := sr.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	typ, sr := schemaObjectType(t, r)
 	vals := map[string]tftypes.Value{}
 	for k, at := range typ.AttributeTypes {
 		vals[k] = tftypes.NewValue(at, nil)

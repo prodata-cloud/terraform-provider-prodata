@@ -14,7 +14,13 @@ const kubeconfigEndpointPath = "/panel-main/api/kubernetes/getClusterKubeconfig/
 
 // kubeconfigPanel answers GET /getClusterKubeconfig/313 with the replies in order (the last
 // one repeats) and counts the calls; any other request fails the test.
-func kubeconfigPanel(t *testing.T, replies ...[2]any) (*Client, func() int) {
+// cannedReply is one HTTP answer of a fake panel.
+type cannedReply struct {
+	status int
+	body   string
+}
+
+func kubeconfigPanel(t *testing.T, replies ...cannedReply) (*Client, func() int) {
 	t.Helper()
 	var mu sync.Mutex
 	calls := 0
@@ -29,8 +35,8 @@ func kubeconfigPanel(t *testing.T, replies ...[2]any) (*Client, func() int) {
 		calls++
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(reply[0].(int))
-		_, _ = w.Write([]byte(reply[1].(string)))
+		w.WriteHeader(reply.status)
+		_, _ = w.Write([]byte(reply.body))
 	}))
 	t.Cleanup(srv.Close)
 	return newTestClient(t, srv), func() int { mu.Lock(); defer mu.Unlock(); return calls }
@@ -88,7 +94,7 @@ func TestGetClusterKubeconfig_Contract(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, _ := kubeconfigPanel(t, [2]any{tt.status, tt.body})
+			c, _ := kubeconfigPanel(t, cannedReply{tt.status, tt.body})
 			secret, err := c.GetClusterKubeconfig(context.Background(), 313, nil)
 			tt.check(t, secret, err)
 		})
@@ -97,7 +103,7 @@ func TestGetClusterKubeconfig_Contract(t *testing.T) {
 
 // A credentials reply that cannot be decoded must not carry its body in the error.
 func TestGetClusterKubeconfig_ErrorsDropTheBody(t *testing.T) {
-	c, _ := kubeconfigPanel(t, [2]any{200, `{"error":0,"errMessage":null,"data":{"secret":"SECRET-MARKER"}}`})
+	c, _ := kubeconfigPanel(t, cannedReply{200, `{"error":0,"errMessage":null,"data":{"secret":"SECRET-MARKER"}}`})
 	_, err := c.GetClusterKubeconfig(context.Background(), 313, nil)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
@@ -110,7 +116,7 @@ func TestGetClusterKubeconfig_ErrorsDropTheBody(t *testing.T) {
 
 func TestClusterKubeconfig(t *testing.T) {
 	t.Run("inline kubeconfig of an older panel is used without a request", func(t *testing.T) {
-		c, calls := kubeconfigPanel(t, [2]any{200, kubeconfigOK})
+		c, calls := kubeconfigPanel(t, cannedReply{200, kubeconfigOK})
 		got, err := c.ClusterKubeconfig(context.Background(), &Cluster{ID: 313, Status: ClusterStatusSuccess, Kubeconfig: "aW5saW5l"}, nil)
 		if err != nil || got != "aW5saW5l" || calls() != 0 {
 			t.Errorf("got %q, %v after %d calls", got, err, calls())
@@ -118,7 +124,7 @@ func TestClusterKubeconfig(t *testing.T) {
 	})
 	for _, status := range []string{ClusterStatusNew, ClusterStatusDeleting, ClusterStatusDeleted} {
 		t.Run("nothing is asked while "+status, func(t *testing.T) {
-			c, calls := kubeconfigPanel(t, [2]any{200, kubeconfigOK})
+			c, calls := kubeconfigPanel(t, cannedReply{200, kubeconfigOK})
 			got, err := c.ClusterKubeconfig(context.Background(), &Cluster{ID: 313, Status: status}, nil)
 			if err != nil || got != "" || calls() != 0 {
 				t.Errorf("got %q, %v after %d calls", got, err, calls())
@@ -126,21 +132,21 @@ func TestClusterKubeconfig(t *testing.T) {
 		})
 	}
 	t.Run("an older panel without the endpoint has none yet", func(t *testing.T) {
-		c, _ := kubeconfigPanel(t, [2]any{404, kubeconfigNoEndpoint})
+		c, _ := kubeconfigPanel(t, cannedReply{404, kubeconfigNoEndpoint})
 		got, err := c.ClusterKubeconfig(context.Background(), &Cluster{ID: 313, Status: ClusterStatusSuccess}, nil)
 		if err != nil || got != "" {
 			t.Errorf("got %q, %v", got, err)
 		}
 	})
 	t.Run("a cluster that changed under the read is asked once more", func(t *testing.T) {
-		c, calls := kubeconfigPanel(t, [2]any{409, kubeconfigChanged}, [2]any{200, kubeconfigOK})
+		c, calls := kubeconfigPanel(t, cannedReply{409, kubeconfigChanged}, cannedReply{200, kubeconfigOK})
 		got, err := c.ClusterKubeconfig(context.Background(), &Cluster{ID: 313, Status: ClusterStatusSuccess}, nil)
 		if err != nil || got != "a3ViZWNvbmZpZw==" || calls() != 2 {
 			t.Errorf("got %q, %v after %d calls", got, err, calls())
 		}
 	})
 	t.Run("not ready is not retried here", func(t *testing.T) {
-		c, calls := kubeconfigPanel(t, [2]any{409, kubeconfigNotReady})
+		c, calls := kubeconfigPanel(t, cannedReply{409, kubeconfigNotReady})
 		_, err := c.ClusterKubeconfig(context.Background(), &Cluster{ID: 313, Status: ClusterStatusProcessing}, nil)
 		if !IsKubeconfigNotReady(err) || calls() != 1 {
 			t.Errorf("got %v after %d calls", err, calls())

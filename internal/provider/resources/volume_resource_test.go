@@ -24,7 +24,7 @@ import (
 // the listed volumes appear.
 type volumePanel struct {
 	mu            sync.Mutex
-	createReplies [][2]any
+	createReplies []cannedReply
 	listed        []map[string]any
 	listAfter     int
 	posts, lists  int
@@ -40,8 +40,8 @@ func newVolumePanel(t *testing.T, p *volumePanel) *client.Client {
 		case r.Method == http.MethodPost && r.URL.Path == "/panel-main/api/v2/volumes":
 			reply := p.createReplies[min(p.posts, len(p.createReplies)-1)]
 			p.posts++
-			w.WriteHeader(reply[0].(int))
-			_, _ = w.Write([]byte(reply[1].(string)))
+			w.WriteHeader(reply.status)
+			_, _ = w.Write([]byte(reply.body))
 		case r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/v2/volumes":
 			p.lists++
 			data := []map[string]any{}
@@ -73,9 +73,7 @@ const volumeCreated = `{"success":true,"data":{"id":41,"name":"data","type":"SSD
 func createVolume(t *testing.T, c *client.Client) resource.CreateResponse {
 	t.Helper()
 	r := &VolumeResource{client: c}
-	var sr resource.SchemaResponse
-	r.Schema(context.Background(), resource.SchemaRequest{}, &sr)
-	typ := sr.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	typ, sr := schemaObjectType(t, r)
 	vals := map[string]tftypes.Value{}
 	for k, at := range typ.AttributeTypes {
 		vals[k] = tftypes.NewValue(at, nil)
@@ -102,7 +100,7 @@ func fastVolumeAwait(t *testing.T) {
 func TestVolumeCreate_StillRunningIsAwaitedNotResent(t *testing.T) {
 	fastVolumeAwait(t)
 	p := &volumePanel{
-		createReplies: [][2]any{{http.StatusServiceUnavailable, v2Error(366870)}},
+		createReplies: []cannedReply{{http.StatusServiceUnavailable, v2Error(366870)}},
 		listed:        []map[string]any{{"id": 41, "name": "data", "type": "SSD", "size": 20}},
 		listAfter:     2,
 	}
@@ -122,7 +120,7 @@ func TestVolumeCreate_StillRunningIsAwaitedNotResent(t *testing.T) {
 func TestVolumeCreate_StillRunningThenAnotherVolumeOfThatName(t *testing.T) {
 	fastVolumeAwait(t)
 	p := &volumePanel{
-		createReplies: [][2]any{{http.StatusServiceUnavailable, v2Error(366870)}},
+		createReplies: []cannedReply{{http.StatusServiceUnavailable, v2Error(366870)}},
 		listed:        []map[string]any{{"id": 41, "name": "data", "type": "HDD", "size": 20}},
 	}
 	resp := createVolume(t, newVolumePanel(t, p))
@@ -133,7 +131,7 @@ func TestVolumeCreate_StillRunningThenAnotherVolumeOfThatName(t *testing.T) {
 
 func TestVolumeCreate_StillRunningNeverReady(t *testing.T) {
 	fastVolumeAwait(t)
-	p := &volumePanel{createReplies: [][2]any{{http.StatusServiceUnavailable, v2Error(366870)}}, listAfter: 1 << 30}
+	p := &volumePanel{createReplies: []cannedReply{{http.StatusServiceUnavailable, v2Error(366870)}}, listAfter: 1 << 30}
 	resp := createVolume(t, newVolumePanel(t, p))
 	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "not ready") {
 		t.Fatalf("want a not-ready error, got %v", resp.Diagnostics)
@@ -144,7 +142,7 @@ func TestVolumeCreate_StillRunningNeverReady(t *testing.T) {
 }
 
 func TestVolumeCreate_NothingReservedIsRetried(t *testing.T) {
-	p := &volumePanel{createReplies: [][2]any{{http.StatusServiceUnavailable, v2Error(744)}, {http.StatusOK, volumeCreated}}}
+	p := &volumePanel{createReplies: []cannedReply{{http.StatusServiceUnavailable, v2Error(744)}, {http.StatusOK, volumeCreated}}}
 	resp := createVolume(t, newVolumePanel(t, p))
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
@@ -155,7 +153,7 @@ func TestVolumeCreate_NothingReservedIsRetried(t *testing.T) {
 }
 
 func TestVolumeCreate_NameTakenSaysHowToImport(t *testing.T) {
-	p := &volumePanel{createReplies: [][2]any{{http.StatusConflict, v2Error(614)}}}
+	p := &volumePanel{createReplies: []cannedReply{{http.StatusConflict, v2Error(614)}}}
 	resp := createVolume(t, newVolumePanel(t, p))
 	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "terraform import") {
 		t.Fatalf("want import guidance, got %v", resp.Diagnostics)

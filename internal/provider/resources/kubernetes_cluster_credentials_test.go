@@ -507,7 +507,7 @@ type credPanel struct {
 	// neither the kubeconfig nor the private key, createCluster returns the private key, and
 	// GET /getClusterKubeconfig/313 answers with credReply (HTTP status, body).
 	newer     bool
-	credReply [2]any
+	credReply cannedReply
 
 	// createBusy makes createCluster record the cluster and still answer 503, as a newer
 	// panel's preflight can; a recorded cluster is listed by getClusters.
@@ -522,14 +522,14 @@ func (p *credPanel) makeNewer() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.newer = true
-	p.credReply = [2]any{http.StatusOK, `{"error":0,"errMessage":null,"data":"` + p.cluster.secret + `"}`}
+	p.credReply = cannedReply{http.StatusOK, `{"error":0,"errMessage":null,"data":"` + p.cluster.secret + `"}`}
 }
 
 // refuseCredentials makes the kubeconfig endpoint answer with status and body.
 func (p *credPanel) refuseCredentials(status int, body string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.credReply = [2]any{status, body}
+	p.credReply = cannedReply{status, body}
 }
 
 func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
@@ -588,8 +588,9 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 			}
 			data = credClusterBody(credClusterView{status: "NEW", version: view.version})
 			if newer {
-				data = bodyOf(credClusterView{status: "NEW", version: view.version})
-				data.(map[string]any)["privateKeyEncoded"] = view.private
+				created := bodyOf(credClusterView{status: "NEW", version: view.version})
+				created["privateKeyEncoded"] = view.private
+				data = created
 			}
 		case r.Method == http.MethodPost && r.URL.Path == base+"/updateClusterKuberVersion/313":
 			data = bodyOf(view)
@@ -601,8 +602,8 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(credReply[0].(int))
-			_, _ = w.Write([]byte(credReply[1].(string)))
+			w.WriteHeader(credReply.status)
+			_, _ = w.Write([]byte(credReply.body))
 			return
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getCluster/313":
 			if onRead != nil {
