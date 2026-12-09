@@ -98,3 +98,45 @@ func TestVolumeLegacyPhysicalIdentityAssertionsAreExplicitOnWire(t *testing.T) {
 		t.Fatalf("query=%s err=%v", (*seen)[1].query, err)
 	}
 }
+
+// The panel reports an absent binding as DELETED with the request's own direction, so a
+// cancelled or refused attach reads DELETED + ATTACH (B1). NOT_SUBMITTED proves absence only
+// with canRelease.
+func TestVolumeMoveAbsenceWhateverTheDirection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     string
+		direction  string
+		canRelease any
+		accepted   bool
+	}{
+		{"cancelled attach", "DELETED", "ATTACH", true, true},
+		{"finished detach", "DELETED", "DETACH", true, true},
+		{"attach never submitted", "NOT_SUBMITTED", "ATTACH", true, true},
+		{"detach never submitted", "NOT_SUBMITTED", "DETACH", true, true},
+		{"not submitted, not releasable", "NOT_SUBMITTED", "ATTACH", false, false},
+		{"not submitted, releasability unknown", "NOT_SUBMITTED", "ATTACH", nil, false},
+		{"absent while still running", "RUNNING", "ATTACH", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				value := map[string]any{"contract": VolumeAttachmentContract, "id": 9, "vmId": 7, "volumeId": 8,
+					"exists": false, "direction": tc.direction, "status": tc.status, "canRelease": tc.canRelease}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": value})
+			}))
+			defer srv.Close()
+			c, e := New(Config{APIBaseURL: srv.URL, APIKeyID: "fake", APISecretKey: "fake"})
+			if e != nil {
+				t.Fatal(e)
+			}
+			_, e = c.GetVolumeAttachment(context.Background(), 7, 8, 9, nil)
+			if tc.accepted && e != nil {
+				t.Fatalf("absence rejected: %v", e)
+			}
+			if !tc.accepted && e == nil {
+				t.Fatal("unproven absence accepted")
+			}
+		})
+	}
+}

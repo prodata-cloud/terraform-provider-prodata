@@ -32,7 +32,10 @@ func (v *VolumeAttachmentOperation) validate(vmID, volumeID, attachmentID int64)
 	default:
 		return fmt.Errorf("the API returned an unknown volume attachment status")
 	}
-	confirmedAbsent := v.Status == "DELETED" && v.Direction == "DETACH" || v.Status == "NOT_SUBMITTED" && v.Direction == "ATTACH" && v.CanRelease != nil && *v.CanRelease
+	// The panel reports an absent binding as DELETED whatever the request's direction was: a
+	// cancelled or refused attach reads DELETED + ATTACH, a finished detach DELETED + DETACH.
+	// NOT_SUBMITTED proves absence only together with canRelease.
+	confirmedAbsent := v.Status == "DELETED" || v.Status == "NOT_SUBMITTED" && v.CanRelease != nil && *v.CanRelease
 	if !*v.Exists && !confirmedAbsent {
 		return fmt.Errorf("the API did not positively confirm volume attachment absence")
 	}
