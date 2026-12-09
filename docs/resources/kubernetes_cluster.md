@@ -198,7 +198,7 @@ Here the cluster is created in the same configuration, so `cluster_id` is not kn
   - `interface_id` (Number, Required) ID of its interface on the network.
   - `expected_address` (String, Required) The interface's address as listed; the panel refuses the order if it changed.
 - `reserved_ip_pool_id` (Number) ID of a public IP kept from a deleted cluster or load balancer (`keep_public_ip_on_destroy`) for the public endpoint. Requires `public_endpoint_enabled`. The panel does not report it, so setting it on an imported cluster, or removing it, only records that; changing it to another IP forces a new resource.
-- `keep_public_ip_on_destroy` (Boolean) Keep the public IP when the cluster is destroyed, reserved for a later cluster or load balancer (`reserved_ip_pool_id`). Defaults to `false`: the IP is released, also one the cluster was given through `reserved_ip_pool_id` (set `true` to keep that IP across a replacement); without `reserved_ip_pool_id`, `false` leaves a reservation made in the panel as it is. Changing it alone sends nothing to the panel.
+- `keep_public_ip_on_destroy` (Boolean) Keep the public IP when the cluster is destroyed, reserved for a later cluster or load balancer (`reserved_ip_pool_id`). Defaults to `false`: the platform's default, which releases the IP unless it is reserved (an IP taken through `reserved_ip_pool_id` stays reserved, so a replacement can take it again). Changing it alone sends nothing to the panel.
 - `timeouts` (Object) See [Timeouts](#timeouts) below.
 
 ### Attribute Reference

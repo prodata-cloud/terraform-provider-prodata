@@ -103,10 +103,9 @@ func k8sGatewayAttributes() map[string]schema.Attribute {
 		},
 		"keep_public_ip_on_destroy": schema.BoolAttribute{
 			MarkdownDescription: "Keep the public IP when the cluster is destroyed, reserved for a later cluster or load " +
-				"balancer (`reserved_ip_pool_id`). Default `false`: the IP is released, also one the cluster was given " +
-				"through `reserved_ip_pool_id` (set it to `true` to keep that IP across a replacement). Without " +
-				"`reserved_ip_pool_id`, `false` leaves a reservation made in the panel as it is. Changing it alone sends " +
-				"nothing to the panel.",
+				"balancer (`reserved_ip_pool_id`). Default `false`: the platform's default, which releases the IP unless " +
+				"it is reserved (an IP taken through `reserved_ip_pool_id` stays reserved, so a replacement can take it " +
+				"again). Changing it alone sends nothing to the panel.",
 			Optional: true,
 			Computed: true,
 			Default:  booldefault.StaticBool(false),

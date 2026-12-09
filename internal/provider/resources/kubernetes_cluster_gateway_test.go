@@ -189,9 +189,9 @@ func TestClusterDelete_KeepsThePublicIPWhenAsked(t *testing.T) {
 	}
 }
 
-// A cluster given a reserved IP releases it on destroy unless told to keep it: without the
-// parameter the panel would leave it reserved.
-func TestClusterDelete_ReleasesAReservedIP(t *testing.T) {
+// A cluster given a reserved IP is deleted without keepPublicIp=false: that would drop the
+// reservation, and a replacement taking the same reserved_ip_pool_id would then be refused.
+func TestClusterDelete_LeavesAReservedIPReserved(t *testing.T) {
 	var deleteURI string
 	c := protectionClient(t, func(w http.ResponseWriter, q *http.Request) {
 		switch {
@@ -215,7 +215,7 @@ func TestClusterDelete_ReleasesAReservedIP(t *testing.T) {
 	state.SetAttribute(context.Background(), path.Root("reserved_ip_pool_id"), types.Int64Value(55))
 	deleted := resource.DeleteResponse{State: state}
 	(&K8sClusterResource{c: c}).Delete(context.Background(), resource.DeleteRequest{State: state}, &deleted)
-	if deleted.Diagnostics.HasError() || !strings.Contains(deleteURI, "keepPublicIp=false") {
+	if deleted.Diagnostics.HasError() || deleteURI == "" || strings.Contains(deleteURI, "keepPublicIp") {
 		t.Fatalf("delete %q: %v", deleteURI, deleted.Diagnostics)
 	}
 }

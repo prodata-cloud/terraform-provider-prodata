@@ -1365,14 +1365,12 @@ func (r *K8sClusterResource) Delete(ctx context.Context, req resource.DeleteRequ
 			resp.Diagnostics.AddError("Durable Cluster Deletion API Required", err.Error())
 			return
 		}
-		// Without the parameter the panel leaves the IP's reservation as it is, which would keep one
-		// the cluster was given through reserved_ip_pool_id: that is released explicitly.
+		// Without the parameter the panel leaves a reservation as it is: an IP the cluster was given
+		// through reserved_ip_pool_id stays reserved, so a replacement can take it again. Sending
+		// keepPublicIp=false would drop it, and the replacement's create would then be refused.
 		del := r.c.DeleteCluster
-		switch {
-		case data.KeepPublicIPOnDestroy.ValueBool():
+		if data.KeepPublicIPOnDestroy.ValueBool() {
 			del = r.c.DeleteClusterKeepingIP
-		case !data.ReservedIPPoolID.IsNull():
-			del = r.c.DeleteClusterReleasingIP
 		}
 		if err := del(ctx, id, opts); err != nil {
 			resp.Diagnostics.AddError("Unable to delete Kubernetes cluster", client.KuberErrorDetail(err))

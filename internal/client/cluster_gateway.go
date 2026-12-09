@@ -116,13 +116,6 @@ func (c *Client) UpdateClusterVersionWithGateway(ctx context.Context, id int64, 
 	return singleCluster(dto, err, fmt.Sprintf("update cluster %d version", id))
 }
 
-// DeleteClusterReleasingIP deletes a cluster and releases its public IP, even one it was given
-// reserved (reservedIpPoolId), which a delete without the parameter would leave reserved.
-func (c *Client) DeleteClusterReleasingIP(ctx context.Context, id int64, opts *RequestOpts) error {
-	_, err := doKuberV1[json.RawMessage](ctx, c, http.MethodPost, fmt.Sprintf("/deleteCluster/%d?keepPublicIp=false", id), nil, opts)
-	return err
-}
-
 // DeleteClusterKeepingIP deletes a cluster and keeps its public IP reserved for a later cluster
 // (reservedIpPoolId). Without the parameter (DeleteCluster) the panel leaves the reservation as
 // it is; an explicit keepPublicIp=false would drop one made earlier.
