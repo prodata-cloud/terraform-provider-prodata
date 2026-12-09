@@ -292,16 +292,17 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 					func(_ context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
 						// The panel does not report it: after an import, or an upgrade from a provider
 						// without it, the state has none and the load balancer is not new.
-						resp.RequiresReplace = !req.StateValue.IsNull()
+						resp.RequiresReplace = !req.StateValue.IsNull() && !req.PlanValue.IsNull()
 					},
-					"Changing a recorded value forces a new resource.",
-					"Changing a recorded value forces a new resource.",
+					"Changing it to another IP forces a new resource.",
+					"Changing it to another IP forces a new resource.",
 				)},
 			},
 			"keep_public_ip_on_destroy": schema.BoolAttribute{
 				MarkdownDescription: "Keep the public IP when the load balancer is destroyed, reserved for a later load balancer " +
-					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the panel's " +
-					"default (the IP is released unless it was reserved in the panel).",
+					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the IP is " +
+					"released, also one given through `reserved_ip_pool_id` (set `true` to keep that IP across a replacement); " +
+					"without `reserved_ip_pool_id`, a reservation made in the panel is left as it is.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -764,9 +765,14 @@ func (r *LbResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 		del = func() error { return r.c.DeleteLoadBalancerCCM(ctx, id, opts) }
 	case client.LbSourceFrontend, "":
 		// "" handles legacy imports where Source was never populated; default to frontend.
-		if data.KeepPublicIPOnDestroy.ValueBool() {
+		// Without the parameter the panel leaves the IP's reservation as it is, which would keep one
+		// the load balancer was given through reserved_ip_pool_id: that is released explicitly.
+		switch {
+		case data.KeepPublicIPOnDestroy.ValueBool():
 			del = func() error { return r.c.DeleteLoadBalancerFrontendKeepingIP(ctx, id, opts) }
-		} else {
+		case !data.ReservedIPPoolID.IsNull():
+			del = func() error { return r.c.DeleteLoadBalancerFrontendReleasingIP(ctx, id, opts) }
+		default:
 			del = func() error { return r.c.DeleteLoadBalancerFrontend(ctx, id, opts) }
 		}
 	default:

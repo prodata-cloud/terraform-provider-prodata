@@ -255,3 +255,18 @@ func TestLbValidateConfig_ProxyProtocolNeedsTCP(t *testing.T) {
 		t.Errorf("want the TCP-only error, got %v", resp.Diagnostics)
 	}
 }
+
+// A load balancer given a reserved IP releases it on destroy unless told to keep it: without the
+// parameter the panel would leave it reserved.
+func TestLbDelete_ReleasesAReservedIP(t *testing.T) {
+	p := &lbFeaturePanel{}
+	r := &LbResource{c: p.client(t)}
+	st, sr := lbValue(t, r, map[string]tftypes.Value{"id": nirNum(9), "source": nirStr(client.LbSourceFrontend),
+		"region": nirStr("TEST"), "project_tag": nirStr("proj"), "reserved_ip_pool_id": nirNum(31)})
+	state := tfsdk.State{Schema: sr.Schema, Raw: st}
+	resp := resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	if resp.Diagnostics.HasError() || !strings.Contains(p.deleteURI, "keepPublicIp=false") {
+		t.Fatalf("delete %q: %v", p.deleteURI, resp.Diagnostics)
+	}
+}

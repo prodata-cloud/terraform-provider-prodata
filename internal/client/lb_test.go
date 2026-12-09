@@ -211,15 +211,16 @@ func TestLBErrorDetail(t *testing.T) {
 // methods send; the verbs stand for the method's arguments other than the
 // context, a request body and opts, in order.
 var lbRequests = map[string]string{
-	"CreateLoadBalancerFrontend":          "POST /api/loadbalancer/createLoadbalancer",
-	"CreateLoadBalancerCCM":               "POST /api/ccm/loadbalancer/create",
-	"GetLoadBalancer":                     "GET /api/loadbalancer/getLoadBalancer?loadBalancerId=%d",
-	"ListLoadBalancers":                   "GET /api/loadbalancer/getUserLoadBalancers",
-	"ConfigureLoadBalancerFrontend":       "POST /api/loadbalancer/configureLoadbalancer/%d",
-	"ConfigureLoadBalancerCCM":            "POST /api/ccm/loadbalancer/configureLoadbalancer/%d",
-	"DeleteLoadBalancerFrontend":          "POST /api/loadbalancer/deleteLoadbalancer/%d",
-	"DeleteLoadBalancerFrontendKeepingIP": "POST /api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=true",
-	"DeleteLoadBalancerCCM":               "POST /api/ccm/loadbalancer/deleteLoadbalancer/%d",
+	"CreateLoadBalancerFrontend":            "POST /api/loadbalancer/createLoadbalancer",
+	"CreateLoadBalancerCCM":                 "POST /api/ccm/loadbalancer/create",
+	"GetLoadBalancer":                       "GET /api/loadbalancer/getLoadBalancer?loadBalancerId=%d",
+	"ListLoadBalancers":                     "GET /api/loadbalancer/getUserLoadBalancers",
+	"ConfigureLoadBalancerFrontend":         "POST /api/loadbalancer/configureLoadbalancer/%d",
+	"ConfigureLoadBalancerCCM":              "POST /api/ccm/loadbalancer/configureLoadbalancer/%d",
+	"DeleteLoadBalancerFrontend":            "POST /api/loadbalancer/deleteLoadbalancer/%d",
+	"DeleteLoadBalancerFrontendKeepingIP":   "POST /api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=true",
+	"DeleteLoadBalancerFrontendReleasingIP": "POST /api/loadbalancer/deleteLoadbalancer/%d?keepPublicIp=false",
+	"DeleteLoadBalancerCCM":                 "POST /api/ccm/loadbalancer/deleteLoadbalancer/%d",
 }
 
 // An error code LBErrorDetail does not map reaches the diagnostics as the
