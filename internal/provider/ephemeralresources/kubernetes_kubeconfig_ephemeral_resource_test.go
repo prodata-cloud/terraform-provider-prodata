@@ -244,13 +244,33 @@ type fakePanel struct {
 	c    *client.Client
 }
 
+// oldPanelKubeconfig is how a panel without the kubeconfig endpoint (production before it
+// shipped) answers GET /getClusterKubeconfig: Spring's 404 for an unknown path, rendered in
+// the V2 envelope by the panel's catch-all handler.
+func oldPanelKubeconfig(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":404,"message":"No static resource api/kubernetes/getClusterKubeconfig/313."}]}`))
+}
+
+// newFakePanel is a panel without the kubeconfig endpoint: handler answers everything else.
 func newFakePanel(t *testing.T, handler http.HandlerFunc) *fakePanel {
+	return newFakePanelWithKubeconfig(t, handler, oldPanelKubeconfig)
+}
+
+// newFakePanelWithKubeconfig routes GET /getClusterKubeconfig/... to kubeconfig and every
+// other request to handler.
+func newFakePanelWithKubeconfig(t *testing.T, handler, kubeconfig http.HandlerFunc) *fakePanel {
 	t.Helper()
 	p := &fakePanel{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		p.seen = append(p.seen, seenRequest{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone()})
 		p.mu.Unlock()
+		if strings.Contains(r.URL.Path, "/getClusterKubeconfig/") {
+			kubeconfig(w, r)
+			return
+		}
 		handler(w, r)
 	}))
 	t.Cleanup(srv.Close)

@@ -9,6 +9,8 @@ description: |-
 
 Look up a single ProData Managed Kubernetes cluster by `id` or `name` (exactly one is required). Returns the cluster's configuration plus its `kube_config`, API endpoint and counts.
 
+On newer panels the kubeconfig comes from the panel's credentials endpoint, which requires an API key with Kubernetes write access to the cluster's project (with a read-only key `kube_config` is null), and `private_key_encoded` is always null: the panel returns the private key only when the cluster is created.
+
 Looking up by `id` can return a soft-deleted cluster, which is rejected with an error; looking up by `name` only sees live clusters and errors on an ambiguous name.
 
 ~> **Note:** Like the cluster resource, this data source stores the cluster's credentials — `kube_config` and, when the platform generated the nodes' SSH key pair, `private_key_encoded` — in Terraform state by default. Set `exclude_credentials_from_state = true` to keep them out, and read the kubeconfig with the [`prodata_kubernetes_kubeconfig`](../ephemeral-resources/kubernetes_kubeconfig.md) ephemeral resource instead. See [Credentials in Terraform state](../resources/kubernetes_cluster.md#credentials-in-terraform-state).

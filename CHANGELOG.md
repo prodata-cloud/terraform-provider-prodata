@@ -4,6 +4,24 @@ All notable changes to this provider are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.2] - 2026-12-09
+
+Compatibility with the newer panel API, which already runs on the test environment. Every change keeps working against older panels.
+
+### Fixed
+
+- `prodata_kubernetes_cluster`, the `prodata_kubernetes_cluster` data source and the `prodata_kubernetes_kubeconfig` ephemeral resource read the kubeconfig from the panel's credentials endpoint when the cluster no longer carries it (newer panels). The endpoint requires Kubernetes write access; with a read-only key the resource warns and leaves `kube_config` null, and the ephemeral resource fails with an explanation. The resource keeps `private_key_encoded` from the create response, and keeps the stored credentials when the panel does not hand them out at refresh time.
+- `prodata_volume`: a create the panel accepted but had not finished (code 366870) is no longer sent again — the retry was refused with 614 and left the first volume outside Terraform. The provider waits for the volume instead. A 614 now explains how to import the existing volume.
+- `prodata_kubernetes_cluster` and `prodata_kubernetes_node_pool`: a create the panel recorded before answering 503 is adopted by name instead of being sent again.
+- Kubernetes operations that the panel has switched off until its upgrade is complete (503 "requires the upgraded controller", "disabled until …", code 366872) fail at once instead of being retried for minutes.
+- `prodata_kubernetes_node_pool`: waiting for a pool ends with an error when the pool reports `FAIL`, `DELETING` or `DELETED`, instead of running into the timeout.
+- `prodata_lb`: deleting a load balancer retries while the panel rebuilds its backends (503 with `X-Prodata-Retry-Safe`), as create and update already did.
+
+### Changed
+
+- `prodata_kubernetes_cluster`: `terraform plan` refuses a `kubernetes_version` change other than a newer patch of the same minor version or the next minor version, which the newer panel refuses after accepting the request. This applies to older panels too: a downgrade, which they accepted but the cluster cannot carry out, is now refused at plan time.
+- Error messages explain the newer panel's Kubernetes errors (a network without a router — 932, router not ready — 785/1006/1005, no free router address — 933, missing Kubernetes write access — 714, an operation still being settled — 961, and the new 409 texts) and the VM codes 999, 1000 and 1001.
+
 ## [0.31.1] - 2026-11-06
 
 ### Fixed

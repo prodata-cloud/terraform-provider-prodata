@@ -165,6 +165,44 @@ func planCredentialsExcluded(ctx context.Context, plan K8sClusterModel, resp *re
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("private_key_encoded"), types.StringNull())...)
 }
 
+// withKubeconfig returns cl with its kubeconfig filled in when the panel no longer sends it on
+// getCluster (newer panels serve it only from GET /getClusterKubeconfig, behind Kubernetes
+// WRITE access). Nothing is asked while the credentials stay out of state. A refusal is only
+// logged: the caller keeps what it had (see keepPriorCredentials) rather than fail a refresh
+// over a credential that is merely not downloadable right now.
+func (r *K8sClusterResource) withKubeconfig(ctx context.Context, cl *client.Cluster, exclude types.Bool, opts *client.RequestOpts) *client.Cluster {
+	if credentialsExcluded(exclude) || cl.Kubeconfig != "" {
+		return cl
+	}
+	out := *cl
+	secret, err := r.c.ClusterKubeconfig(ctx, &out, opts)
+	if err != nil {
+		tflog.Warn(ctx, "The panel did not hand out the cluster's kubeconfig", map[string]any{
+			"id": cl.ID, "reason": client.KuberErrorDetail(err),
+		})
+		return &out
+	}
+	out.Kubeconfig = secret
+	return &out
+}
+
+// keepPriorCredentials puts back the credentials m held before for each one the panel did not
+// return now. Newer panels return the SSH private key only in the create response and the
+// kubeconfig only from a dedicated endpoint that can refuse (not ready yet, no write access),
+// so an empty value there means "not handed out now", not "gone". Unknown or null priors
+// (a plan, a first read after import) leave the attribute as applyServerState set it.
+func keepPriorCredentials(m *K8sClusterModel, cl *client.Cluster, priorConfig types.Object, priorKey types.String) {
+	if credentialsExcluded(m.ExcludeCredentialsFromState) {
+		return
+	}
+	if cl.Kubeconfig == "" && !priorConfig.IsNull() && !priorConfig.IsUnknown() {
+		m.KubeConfig = priorConfig
+	}
+	if cl.PrivateKeyEncoded == "" && !priorKey.IsNull() && !priorKey.IsUnknown() {
+		m.PrivateKeyEncoded = priorKey
+	}
+}
+
 // K8sAutoscalingModel is the optional autoscaling sub-block. Its mere presence
 // means "autoscaling enabled"; absence means a fixed-size pool (node_count).
 type K8sAutoscalingModel struct {
@@ -172,8 +210,16 @@ type K8sAutoscalingModel struct {
 	MaxNodes types.Int64 `tfsdk:"max_nodes"`
 }
 
+// k8sPollInterval and k8sKubeconfigGrace are variables only so tests can shorten them.
+var (
+	k8sPollInterval = 30 * time.Second
+	// k8sKubeconfigGrace bounds how long create polling waits for the lazily
+	// fetched kubeconfig after the cluster is already SUCCESS, so a usable cluster
+	// is not tainted by the full create timeout when the kubeconfig lags (G5).
+	k8sKubeconfigGrace = 3 * time.Minute
+)
+
 const (
-	k8sPollInterval      = 30 * time.Second
 	k8sDefaultCreateTime = 90 * time.Minute
 	k8sDefaultUpdateTime = 60 * time.Minute
 	// k8sDefaultDeleteTime is deliberately long: teardown is async — after the delete
@@ -183,14 +229,36 @@ const (
 	// verdict instead of giving up while teardown is still legitimately in progress.
 	k8sDefaultDeleteTime  = 45 * time.Minute
 	k8sMaxConsecutiveErrs = 3 // ADR-K5: tolerate up to 3 consecutive transient errors
-	// k8sKubeconfigGrace bounds how long create polling waits for the lazily
-	// fetched kubeconfig after the cluster is already SUCCESS, so a usable cluster
-	// is not tainted by the full create timeout when the kubeconfig lags (G5).
-	k8sKubeconfigGrace = 3 * time.Minute
 
 	k8sMinNameLen = 3
 	k8sMaxNameLen = 24
 )
+
+// k8sVersionRegex is the plain x.y[.z] form (optional leading v) the panel checks steps on.
+var k8sVersionRegex = regexp.MustCompile(`^v?(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?$`)
+
+// k8sVersionStepAllowed mirrors the panel's rule for a version change: a newer (or the same)
+// patch of the same minor version, or the next minor version. CAPI refuses skipping a minor
+// version and kubeadm does not downgrade, so anything else would only fail after the panel had
+// accepted it. A version outside the plain form is left to the panel.
+func k8sVersionStepAllowed(from, to string) bool {
+	f := k8sVersionRegex.FindStringSubmatch(strings.TrimSpace(from))
+	t := k8sVersionRegex.FindStringSubmatch(strings.TrimSpace(to))
+	if f == nil || t == nil {
+		return true
+	}
+	num := func(m []string, i int) int {
+		n, _ := strconv.Atoi(m[i])
+		return n
+	}
+	if num(t, 1) != num(f, 1) {
+		return false
+	}
+	if num(t, 2) == num(f, 2) {
+		return num(t, 3) >= num(f, 3)
+	}
+	return num(t, 2) == num(f, 2)+1
+}
 
 // k8sNameRegex: lowercase letters, digits and hyphens; no leading/trailing
 // hyphen. The backend silently lowercases names, so we require lowercase up front
@@ -622,6 +690,17 @@ func (r *K8sClusterResource) ModifyPlan(ctx context.Context, req resource.Modify
 	r.planNodeIPRange(ctx, cfg, plan, &state, &resp.Diagnostics)
 
 	versionChanged := !plan.KubernetesVersion.Equal(state.KubernetesVersion)
+	if versionChanged && !plan.KubernetesVersion.IsUnknown() && !state.KubernetesVersion.IsNull() {
+		from, to := state.KubernetesVersion.ValueString(), plan.KubernetesVersion.ValueString()
+		if !k8sVersionStepAllowed(from, to) {
+			resp.Diagnostics.AddAttributeError(path.Root("kubernetes_version"),
+				"Unsupported Kubernetes version change",
+				fmt.Sprintf("The cluster runs %s and cannot move to %s: Kubernetes can only be upgraded to a "+
+					"newer patch of the same minor version or to the next minor version (no skipping a minor "+
+					"version, no downgrade). Upgrade one minor version at a time.", from, to))
+			return
+		}
+	}
 
 	// ADR-K3: a version upgrade rolls the control plane and can rewrite the kubeconfig /
 	// api_endpoint (and the credentials), and transits the cluster through
@@ -880,11 +959,31 @@ func (r *K8sClusterResource) Create(ctx context.Context, req resource.CreateRequ
 		"name": wire.ClusterName, "region": region, "project_tag": projectTag, "ha": wire.IsHA,
 	})
 
-	// RetryOnBusy covers transient 503 (capacity); it deliberately does not retry
-	// 627. The create endpoint is not idempotent, but it errors before persisting
-	// on a duplicate name, and we adopt-checked above.
-	created, err := client.RetryOnBusy(ctx, client.RetryTimeoutLong, func() (*client.Cluster, error) {
-		return r.c.CreateCluster(ctx, wire, opts)
+	// retryKuberOnBusy covers transient 503 (capacity); it deliberately does not retry
+	// 627. The create endpoint is not idempotent: a newer panel may answer 503 after it has
+	// already recorded the cluster. The name was checked free above, so a cluster of that
+	// name that appears before a retry is the one this create made: adopt it instead of
+	// sending the create again.
+	// When the list cannot be read before a retry, the previous 503 is answered again so the
+	// retry waits instead of sending a create that may be a second one.
+	var lastErr error
+	adopted := false
+	created, err := retryKuberOnBusy(ctx, client.RetryTimeoutLong, func() (*client.Cluster, error) {
+		if lastErr != nil {
+			found, ferr := r.findClusterByName(ctx, plan.Name.ValueString(), opts)
+			if ferr != nil {
+				return nil, lastErr
+			}
+			if found != nil {
+				tflog.Info(ctx, "The cluster was recorded despite a 503 on create; adopting it",
+					map[string]any{"id": found.ID, "status": found.Status})
+				adopted = true
+				return found, nil
+			}
+		}
+		cl, cerr := r.c.CreateCluster(ctx, wire, opts)
+		lastErr = cerr
+		return cl, cerr
 	})
 	if err != nil {
 		detail := client.KuberErrorDetail(err)
@@ -911,14 +1010,27 @@ func (r *K8sClusterResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	final, waitErr := r.waitForClusterReady(ctx, created.ID, "", opts)
-	result := final
-	if result == nil {
-		result = created
+	final, kubeconfigErr, waitErr := r.waitForClusterReady(ctx, created.ID, "", opts)
+	result := created
+	if final != nil {
+		f := *final
+		// Newer panels return the SSH private key in the create response only.
+		if f.PrivateKeyEncoded == "" {
+			f.PrivateKeyEncoded = created.PrivateKeyEncoded
+		}
+		result = &f
 	}
 
 	r.applyServerState(ctx, &plan, result, region, projectTag)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+
+	if adopted && result.PrivateKeyEncoded == "" && plan.SSHAccessEnabled.ValueBool() &&
+		len(plan.PublicKey.ValueString()) <= panelMinPublicKeyBytes && !credentialsExcluded(plan.ExcludeCredentialsFromState) {
+		resp.Diagnostics.AddWarning("The nodes' generated SSH private key was not received",
+			fmt.Sprintf("The panel recorded cluster %d but answered its create with an error, and it hands the "+
+				"generated SSH private key out only in a successful create answer, so private_key_encoded stays "+
+				"empty. To reach the nodes over SSH, recreate the cluster with public_key set to a key you hold.", created.ID))
+	}
 
 	if waitErr != nil {
 		resp.Diagnostics.AddError(
@@ -927,8 +1039,18 @@ func (r *K8sClusterResource) Create(ctx context.Context, req resource.CreateRequ
 		)
 		return
 	}
-	if result != nil && result.Status == client.ClusterStatusSuccess && result.Kubeconfig == "" {
+	if result.Status == client.ClusterStatusSuccess && result.Kubeconfig == "" {
+		if client.IsAPIError(kubeconfigErr, 714) {
+			resp.Diagnostics.AddWarning("The API key may not download this cluster's kubeconfig",
+				fmt.Sprintf("Cluster %d is ready, but the panel hands its kubeconfig only to callers with "+
+					"Kubernetes write access to the cluster's project, and this API key does not have it. "+
+					"kube_config stays empty; use a key with write access and run `terraform refresh`.", created.ID))
+			return
+		}
 		summary, detail := kubeconfigPendingDiag(created.ID, plan.ExcludeCredentialsFromState)
+		if kubeconfigErr != nil && !client.IsKubeconfigNotReady(kubeconfigErr) && !client.IsRetryableTransient(kubeconfigErr) {
+			detail += " The panel's last answer was: " + client.KuberErrorDetail(kubeconfigErr)
+		}
 		resp.Diagnostics.AddWarning(summary, detail)
 	}
 }
@@ -984,7 +1106,10 @@ func (r *K8sClusterResource) Read(ctx context.Context, req resource.ReadRequest,
 	region := valueOrDefault(data.Region, r.c.Region)
 	projectTag := valueOrDefault(data.ProjectTag, r.c.ProjectTag)
 
+	priorConfig, priorKey := data.KubeConfig, data.PrivateKeyEncoded
+	cl = r.withKubeconfig(ctx, cl, data.ExcludeCredentialsFromState, opts)
 	r.applyServerState(ctx, &data, cl, region, projectTag)
+	keepPriorCredentials(&data, cl, priorConfig, priorKey)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -1009,6 +1134,11 @@ func (r *K8sClusterResource) Update(ctx context.Context, req resource.UpdateRequ
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 
+	// upgraded is the converged cluster of a version upgrade, carrying the kubeconfig the wait
+	// fetched for it.
+	var upgraded *client.Cluster
+	versionChanged := !plan.KubernetesVersion.Equal(state.KubernetesVersion)
+
 	// Kubernetes version upgrade (in-place, async) — the only change that calls the cluster.
 	// Every other in-place change (exclude_credentials_from_state, timeouts) only rewrites
 	// state, so it must not depend on the cluster's condition: the flag in particular is
@@ -1028,7 +1158,9 @@ func (r *K8sClusterResource) Update(ctx context.Context, req resource.UpdateRequ
 			resp.Diagnostics.AddError("Unable to upgrade Kubernetes version", client.KuberErrorDetail(err))
 			return
 		}
-		if _, waitErr := r.waitForClusterReady(ctx, id, plan.KubernetesVersion.ValueString(), opts); waitErr != nil {
+		var waitErr error
+		upgraded, _, waitErr = r.waitForClusterReady(ctx, id, plan.KubernetesVersion.ValueString(), opts)
+		if waitErr != nil {
 			resp.Diagnostics.AddError("Cluster did not stabilize after version upgrade",
 				fmt.Sprintf("cluster %d: %s", id, waitErr.Error()))
 			return
@@ -1054,8 +1186,27 @@ func (r *K8sClusterResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	region := valueOrDefault(state.Region, r.c.Region)
 	projectTag := valueOrDefault(state.ProjectTag, r.c.ProjectTag)
+	if final.Kubeconfig == "" && upgraded != nil && upgraded.Kubeconfig != "" {
+		f := *final
+		f.Kubeconfig = upgraded.Kubeconfig
+		final = &f
+	}
+	final = r.withKubeconfig(ctx, final, plan.ExcludeCredentialsFromState, opts)
 	r.applyServerState(ctx, &plan, final, region, projectTag)
+	// The plan holds these computed values as unknown; what was stored is in state. An upgrade
+	// can rewrite the kubeconfig (the API address follows the control plane), so the stored
+	// one is not carried over it.
+	priorConfig := state.KubeConfig
+	if versionChanged {
+		priorConfig = types.ObjectNull(kubeConfigAttrTypes())
+	}
+	keepPriorCredentials(&plan, final, priorConfig, state.PrivateKeyEncoded)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if versionChanged && final.Kubeconfig == "" && !credentialsExcluded(plan.ExcludeCredentialsFromState) {
+		resp.Diagnostics.AddWarning("The cluster's kubeconfig is not available after the upgrade",
+			fmt.Sprintf("Cluster %d was upgraded, but the panel did not hand out its kubeconfig yet, so kube_config "+
+				"is empty. Run `terraform refresh` once it is available.", id))
+	}
 }
 
 // ---- Delete ----
@@ -1298,10 +1449,16 @@ func (r *K8sClusterResource) getClusterWithRetry(ctx context.Context, id int64, 
 // (wantVersion != "") it waits for the cluster to settle on the requested version
 // (clusterUpgradeConverged). FAIL or DELETED is a terminal error. Tolerates up to
 // k8sMaxConsecutiveErrs transient errors (ADR-K5).
-func (r *K8sClusterResource) waitForClusterReady(ctx context.Context, id int64, wantVersion string, opts *client.RequestOpts) (*client.Cluster, error) {
+//
+// Newer panels do not put the kubeconfig on getCluster; it is fetched from their kubeconfig
+// endpoint here (client.ClusterKubeconfig). The second result is that endpoint's last refusal
+// when the wait ends without a kubeconfig; a refusal that waiting cannot change (no write
+// access, say) ends the kubeconfig grace at once.
+func (r *K8sClusterResource) waitForClusterReady(ctx context.Context, id int64, wantVersion string, opts *client.RequestOpts) (*client.Cluster, error, error) {
 	var consecutiveErrs int
 	var last *client.Cluster
 	var kubeconfigDeadline time.Time
+	var kubeconfigErr error
 
 	for {
 		cl, err := r.c.GetCluster(ctx, id, opts)
@@ -1316,8 +1473,15 @@ func (r *K8sClusterResource) waitForClusterReady(ctx context.Context, id int64, 
 				// the requested version with no operation still in flight. Until then,
 				// keep polling rather than return a stale pre-upgrade snapshot.
 				if wantVersion == "" || clusterUpgradeConverged(cl, wantVersion) {
+					if cl.Kubeconfig == "" {
+						secret, kerr := r.c.ClusterKubeconfig(ctx, cl, opts)
+						cl.Kubeconfig, kubeconfigErr = secret, kerr
+						if kerr != nil && !client.IsKubeconfigNotReady(kerr) && !client.IsRetryableTransient(kerr) {
+							return cl, kubeconfigErr, nil
+						}
+					}
 					if cl.Kubeconfig != "" {
-						return cl, nil
+						return cl, nil, nil
 					}
 					// SUCCESS but the kubeconfig (and private key) are fetched lazily
 					// server-side (G5) and can lag — also right after an upgrade rewrites
@@ -1326,27 +1490,27 @@ func (r *K8sClusterResource) waitForClusterReady(ctx context.Context, id int64, 
 					if kubeconfigDeadline.IsZero() {
 						kubeconfigDeadline = time.Now().Add(k8sKubeconfigGrace)
 					} else if !time.Now().Before(kubeconfigDeadline) {
-						return cl, nil
+						return cl, kubeconfigErr, nil
 					}
 				}
 			case client.ClusterStatusFail, client.ClusterStatusDeleted:
-				return cl, fmt.Errorf("terminal status %s", cl.Status)
+				return cl, nil, fmt.Errorf("terminal status %s", cl.Status)
 			}
 		case client.IsKuberNotFound(err):
-			return last, fmt.Errorf("cluster %d disappeared while waiting", id)
+			return last, nil, fmt.Errorf("cluster %d disappeared while waiting", id)
 		default:
 			consecutiveErrs++
 			tflog.Warn(ctx, "Transient error polling cluster", map[string]any{
 				"id": id, "error": err.Error(), "consecutive_errors": consecutiveErrs,
 			})
 			if consecutiveErrs > k8sMaxConsecutiveErrs {
-				return last, fmt.Errorf("polling failed after %d consecutive errors: %w", consecutiveErrs, err)
+				return last, nil, fmt.Errorf("polling failed after %d consecutive errors: %w", consecutiveErrs, err)
 			}
 		}
 
 		select {
 		case <-ctx.Done():
-			return last, ctx.Err()
+			return last, kubeconfigErr, ctx.Err()
 		case <-time.After(k8sPollInterval):
 		}
 	}

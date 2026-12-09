@@ -434,8 +434,27 @@ func (r *K8sNodePoolResource) Create(ctx context.Context, req resource.CreateReq
 	// RetryOnBusy covers transient 503 (capacity); it deliberately does not retry
 	// 627. createNewNodePool returns no id, so success is signalled only by a nil
 	// error; the id is recovered below via an id-set diff.
-	if _, err := client.RetryOnBusy(ctx, client.RetryTimeoutLong, func() (struct{}, error) {
-		return struct{}{}, r.c.CreateNodePool(ctx, wire, opts)
+	// A newer panel records the pool before it answers, and may answer 503 after that (961,
+	// "Pool creation remains recoverable ..."). A new pool of this name that appears before a
+	// retry is the one this create made: stop and resolve it below rather than send the
+	// create again, which the reserved name would refuse.
+	// When the pools cannot be listed before a retry, the previous 503 is answered again so the
+	// retry waits instead of sending a create that may be a second one.
+	var lastErr error
+	if _, err := retryKuberOnBusy(ctx, client.RetryTimeoutLong, func() (struct{}, error) {
+		if lastErr != nil {
+			pools, lerr := r.c.ListNodePools(ctx, clusterID, opts)
+			if lerr != nil {
+				return struct{}{}, lastErr
+			}
+			for i := range pools {
+				if !beforeIDs[pools[i].ID] && strings.ToLower(pools[i].Name) == want {
+					return struct{}{}, nil
+				}
+			}
+		}
+		lastErr = r.c.CreateNodePool(ctx, wire, opts)
+		return struct{}{}, lastErr
 	}); err != nil {
 		resp.Diagnostics.AddError("Unable to create node pool", client.KuberErrorDetail(err))
 		return
@@ -885,8 +904,9 @@ func (r *K8sNodePoolResource) resolveNewPoolID(ctx context.Context, clusterID in
 // status SUCCESS and its live fields match `want`. Pools rest at SUCCESS and the
 // mutating calls are async, so a plain "status == SUCCESS" check can return on the
 // stale pre-mutation snapshot; matching the requested fields makes the wait
-// edge-correct. Pools never reach FAIL/DELETED, so there is no terminal-error
-// branch (a vanished pool is reported as not-found). ADR-K5.
+// edge-correct. Newer panels do report a failed pool (FAIL) and a pool being removed
+// (DELETING, DELETED); those end the wait with an error. A vanished pool is reported
+// as not-found. ADR-K5.
 func (r *K8sNodePoolResource) waitForPoolReady(ctx context.Context, poolID int64, want *K8sNodePoolModel, opts *client.RequestOpts) (*client.NodePool, error) {
 	var consecutiveErrs int
 	var last *client.NodePool
@@ -899,6 +919,12 @@ func (r *K8sNodePoolResource) waitForPoolReady(ctx context.Context, poolID int64
 			tflog.Debug(ctx, "Polling node pool", map[string]any{"id": poolID, "status": pool.Status})
 			if pool.Status == client.ClusterStatusSuccess && nodePoolMatchesDesired(pool, want) {
 				return pool, nil
+			}
+			switch pool.Status {
+			case client.ClusterStatusFail:
+				return pool, fmt.Errorf("node pool %d failed (status FAIL); check it in the ProData console", poolID)
+			case client.ClusterStatusDeleting, client.ClusterStatusDeleted:
+				return pool, fmt.Errorf("node pool %d is being deleted (status %s)", poolID, pool.Status)
 			}
 		case client.IsKuberNotFound(err):
 			return last, fmt.Errorf("node pool %d disappeared while waiting", poolID)

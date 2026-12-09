@@ -293,6 +293,21 @@ func (d *K8sClusterDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		data.MasterFlavorID = types.Int64Null()
 	}
 	data.APIEndpoint = tfutil.StringOrNull(cl.APIEndpoint)
+	if !credentialsExcluded(data.ExcludeCredentialsFromState) && cl.Kubeconfig == "" {
+		// Newer panels serve the kubeconfig only from their kubeconfig endpoint (Kubernetes
+		// WRITE access) and the SSH private key only at create time. A refusal leaves
+		// kube_config null rather than failing the lookup.
+		secret, err := d.c.ClusterKubeconfig(ctx, cl, opts)
+		if err != nil {
+			tflog.Warn(ctx, "The panel did not hand out the cluster's kubeconfig", map[string]any{
+				"id": cl.ID, "reason": client.KuberErrorDetail(err),
+			})
+		} else {
+			withConfig := *cl
+			withConfig.Kubeconfig = secret
+			cl = &withConfig
+		}
+	}
 	data.KubeConfig, data.PrivateKeyEncoded = clusterCredentials(ctx, data.ExcludeCredentialsFromState, cl)
 	data.SSHKeyEncoded = tfutil.StringOrNull(cl.SSHKeyEncoded) // the public half; not a secret
 	data.Status = types.StringValue(cl.Status)

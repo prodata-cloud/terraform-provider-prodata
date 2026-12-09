@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
+	"time"
 
 	"terraform-provider-prodata/internal/client"
 
@@ -146,11 +148,30 @@ func (r *VolumeResource) Create(ctx context.Context, req resource.CreateRequest,
 		"size":        createReq.Size,
 	})
 
+	// A 503 is retried only while it says nothing was reserved (no capacity, say). Newer panels
+	// answer 366870 when the creation they accepted is still running: the name is reserved and
+	// sending the request again could only be refused (614) and leave the first volume behind,
+	// so the provider waits for that volume instead.
+	stillRunning := false
 	volume, err := client.RetryOnBusy(ctx, client.RetryTimeoutShort, func() (*client.Volume, error) {
-		return r.client.CreateVolume(ctx, createReq)
+		v, err := r.client.CreateVolume(ctx, createReq)
+		if client.IsAPIError(err, volumeCreationStillRunning) {
+			stillRunning = true
+			return nil, nil
+		}
+		return v, err
 	})
+	if err == nil && stillRunning {
+		opts := &client.RequestOpts{Region: region, ProjectTag: projectTag}
+		volume, err = awaitCreatedVolume(ctx, r.client, createReq, opts, volumeAwaitInterval, volumeAwaitTimeout)
+	}
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to Create Volume", err.Error())
+		detail := err.Error()
+		if client.IsAPIError(err, 614) {
+			detail = fmt.Sprintf("A volume named %q already exists in this region and project. Import it "+
+				"(terraform import prodata_volume.<name> <id>) or choose a different name. (%s)", createReq.Name, err)
+		}
+		resp.Diagnostics.AddError("Unable to Create Volume", detail)
 		return
 	}
 
@@ -167,6 +188,51 @@ func (r *VolumeResource) Create(ctx context.Context, req resource.CreateRequest,
 	})
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// volumeCreationStillRunning is the panel's answer to a create whose volume is reserved but
+// not ready when the panel stops waiting; a background reconciler finishes it.
+const volumeCreationStillRunning = 366870
+
+var (
+	volumeAwaitInterval = 10 * time.Second
+	volumeAwaitTimeout  = 15 * time.Minute
+)
+
+// awaitCreatedVolume waits for the volume a still-running create reserved to show up in the
+// volume list (it is listed once ready) and returns it. A listed volume of that name but another
+// type or size is somebody else's, which is an error, not a match.
+func awaitCreatedVolume(ctx context.Context, c *client.Client, want client.CreateVolumeRequest, opts *client.RequestOpts, interval, timeout time.Duration) (*client.Volume, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		volumes, err := c.GetVolumes(ctx, opts)
+		if err == nil {
+			for i := range volumes {
+				v := volumes[i]
+				if v.Name != want.Name {
+					continue
+				}
+				if !strings.EqualFold(v.Type, want.Type) || v.Size != want.Size {
+					return nil, fmt.Errorf("the panel reported the creation of volume %q as still running, "+
+						"and a volume of that name now exists with type %s and size %d instead of %s and %d; "+
+						"check it in the console", want.Name, v.Type, v.Size, want.Type, want.Size)
+				}
+				return &v, nil
+			}
+		} else {
+			tflog.Warn(ctx, "Listing volumes while waiting for a created volume failed", map[string]any{"error": err.Error()})
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("the panel accepted the creation of volume %q but it was not ready after %s; "+
+				"it may still finish or be refused. Check it in the console, then import it "+
+				"(terraform import) or run apply again", want.Name, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(interval):
+		}
+	}
 }
 
 func (r *VolumeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

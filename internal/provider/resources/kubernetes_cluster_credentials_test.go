@@ -502,6 +502,36 @@ type credPanel struct {
 
 	// onRead, if set, runs as each getCluster call is served, with its number counting from 1.
 	onRead func(n int)
+
+	// newer turns this into a panel that has the kubeconfig endpoint: getCluster carries
+	// neither the kubeconfig nor the private key, createCluster returns the private key, and
+	// GET /getClusterKubeconfig/313 answers with credReply (HTTP status, body).
+	newer     bool
+	credReply cannedReply
+
+	// createBusy makes createCluster record the cluster and still answer 503, as a newer
+	// panel's preflight can; a recorded cluster is listed by getClusters.
+	createBusy bool
+	recorded   bool
+	creates    int
+	// listFails makes that many getClusters calls fail (HTTP 503) before they answer.
+	listFails int
+}
+
+// makeNewer turns p into a panel with the kubeconfig endpoint (see credPanel.newer) whose
+// endpoint hands out the kubeconfig.
+func (p *credPanel) makeNewer() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.newer = true
+	p.credReply = cannedReply{http.StatusOK, `{"error":0,"errMessage":null,"data":"` + p.cluster.secret + `"}`}
+}
+
+// refuseCredentials makes the kubeconfig endpoint answer with status and body.
+func (p *credPanel) refuseCredentials(status int, body string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.credReply = cannedReply{status, body}
 }
 
 func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
@@ -524,8 +554,16 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 		if r.Method == http.MethodPost && r.URL.Path == base+"/updateClusterKuberVersion/313" {
 			p.cluster.version = r.URL.Query().Get("version")
 		}
-		view := p.cluster
+		view, newer, credReply := p.cluster, p.newer, p.credReply
 		p.mu.Unlock()
+		bodyOf := func(v credClusterView) map[string]any {
+			b := credClusterBody(v)
+			if newer {
+				delete(b, "clusterConfigSecret")
+				delete(b, "privateKeyEncoded")
+			}
+			return b
+		}
 
 		var data any
 		switch {
@@ -533,10 +571,52 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 			data = []map[string]any{{"id": 7, "cpu": 2, "ram": 4, "ssd": 20, "isHa": false}}
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getClusters":
 			data = []any{}
+			p.mu.Lock()
+			failList := p.recorded && p.listFails > 0
+			if failList {
+				p.listFails--
+			}
+			if p.recorded {
+				data = []any{bodyOf(view)}
+			}
+			p.mu.Unlock()
+			if failList {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":503,"message":"restarting"}]}`))
+				return
+			}
 		case r.Method == http.MethodPost && r.URL.Path == base+"/createCluster":
+			p.mu.Lock()
+			p.creates++
+			p.recorded = true
+			busy := p.createBusy
+			p.mu.Unlock()
+			if busy {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":503,"message":"Cluster creation preflight is unavailable"}]}`))
+				return
+			}
 			data = credClusterBody(credClusterView{status: "NEW", version: view.version})
+			if newer {
+				created := bodyOf(credClusterView{status: "NEW", version: view.version})
+				created["privateKeyEncoded"] = view.private
+				data = created
+			}
 		case r.Method == http.MethodPost && r.URL.Path == base+"/updateClusterKuberVersion/313":
-			data = credClusterBody(view)
+			data = bodyOf(view)
+		case r.Method == http.MethodGet && r.URL.Path == base+"/getClusterKube"+"config/313":
+			if !newer {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":404,"message":"No static resource"}]}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(credReply.status)
+			_, _ = w.Write([]byte(credReply.body))
+			return
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getCluster/313":
 			if onRead != nil {
 				onRead(read)
@@ -550,7 +630,7 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 				_, _ = w.Write([]byte(`{"error":500,"errMessage":"boom","data":null}`))
 				return
 			}
-			data = credClusterBody(view)
+			data = bodyOf(view)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -1019,5 +1099,114 @@ func TestUpdate_VersionChangeIsSerializedWithOtherClusterOperations(t *testing.T
 	}
 	if clusterLockHeld(313) {
 		t.Error("the cluster lock must be released when the update returns")
+	}
+}
+
+func TestCreate_ClusterRecordedDespiteA503IsAdopted(t *testing.T) {
+	c, panel := newCredPanel(t)
+	panel.mu.Lock()
+	panel.createBusy = true
+	panel.mu.Unlock()
+	_, sch := k8sObjType(t)
+	plan := k8sRaw(t, map[string]tftypes.Value{
+		"name": nirStr("tfc"), "kubernetes_version": nirStr("v1.31.4"),
+		"high_availability": credBool(false), "network_id": nirNum(7),
+		"pod_cidr": nirStr("10.244.0.0/16"), "master_flavor_id": nirNum(7),
+		"ssh_access_enabled": credBool(false), "public_endpoint_enabled": credBool(false),
+	})
+	req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch, Raw: plan}}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	(&K8sClusterResource{c: c}).Create(context.Background(), req, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	if m := credStateModel(t, resp.State); m.ID.ValueInt64() != 313 {
+		t.Errorf("id = %v, want the recorded cluster 313", m.ID)
+	}
+	panel.mu.Lock()
+	defer panel.mu.Unlock()
+	if panel.creates != 1 {
+		t.Errorf("createCluster sent %d times; a recorded cluster must not be created again", panel.creates)
+	}
+}
+
+func credBusyCreate(t *testing.T, c *client.Client, ssh bool) resource.CreateResponse {
+	t.Helper()
+	_, sch := k8sObjType(t)
+	plan := k8sRaw(t, map[string]tftypes.Value{
+		"name": nirStr("tfc"), "kubernetes_version": nirStr("v1.31.4"),
+		"high_availability": credBool(false), "network_id": nirNum(7),
+		"pod_cidr": nirStr("10.244.0.0/16"), "master_flavor_id": nirNum(7),
+		"ssh_access_enabled": credBool(ssh), "public_endpoint_enabled": credBool(false),
+	})
+	req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch, Raw: plan}}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	(&K8sClusterResource{c: c}).Create(context.Background(), req, &resp)
+	return resp
+}
+
+// A failed list before a retry must not let the create go out a second time.
+func TestCreate_AdoptionWaitsWhileTheListFails(t *testing.T) {
+	c, panel := newCredPanel(t)
+	panel.mu.Lock()
+	panel.createBusy, panel.listFails = true, 1
+	panel.mu.Unlock()
+	resp := credBusyCreate(t, c, false)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	panel.mu.Lock()
+	defer panel.mu.Unlock()
+	if panel.creates != 1 {
+		t.Errorf("createCluster sent %d times", panel.creates)
+	}
+}
+
+// On a newer panel the generated private key is only in a successful create answer.
+func TestNewerPanel_AdoptedClusterWarnsAboutTheLostKey(t *testing.T) {
+	c, panel := newCredPanel(t)
+	panel.makeNewer()
+	panel.mu.Lock()
+	panel.createBusy = true
+	panel.mu.Unlock()
+	resp := credBusyCreate(t, c, true)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	found := false
+	for _, d := range resp.Diagnostics.Warnings() {
+		if strings.Contains(d.Summary(), "private key was not received") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("want the lost-key warning, got %v", resp.Diagnostics)
+	}
+}
+
+// An upgrade may move the API address: a kubeconfig the panel does not hand out right after it
+// must not be replaced by the one stored before the upgrade.
+func TestNewerPanel_UpgradeDoesNotKeepTheOldKubeconfig(t *testing.T) {
+	poll, grace := k8sPollInterval, k8sKubeconfigGrace
+	k8sPollInterval, k8sKubeconfigGrace = 10*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { k8sPollInterval, k8sKubeconfigGrace = poll, grace })
+	c, panel := newCredPanel(t)
+	panel.makeNewer()
+	panel.refuseCredentials(http.StatusConflict, `{"error":409,"errMessage":"Cluster credentials are not ready","data":null}`)
+	st, plan := credStateAndPlan(t, "null", "null", true)
+	plan = credPlanWithVersion(t, plan, "v1.32.1")
+	resp := resource.UpdateResponse{State: st}
+	(&K8sClusterResource{c: c}).Update(context.Background(), resource.UpdateRequest{State: st, Plan: plan}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	m := credStateModel(t, resp.State)
+	if !m.KubeConfig.IsNull() || m.PrivateKeyEncoded.ValueString() != credMarkerPrivateKey {
+		t.Errorf("want no kube_config and the kept private key: %v / %v", m.KubeConfig, m.PrivateKeyEncoded)
+	}
+	if len(resp.Diagnostics.Warnings()) != 1 {
+		t.Errorf("want one warning about the missing kubeconfig, got %v", resp.Diagnostics)
 	}
 }
