@@ -368,9 +368,8 @@ func (r *RouterResource) setOutbound(ctx context.Context, router *client.Router,
 	return current, nil
 }
 
-// applyServerState writes what the panel reports into data. The configured address of a network is
-// kept as configured (null stays null: the router takes the gateway address), and is replaced by
-// the panel's only when one was configured, so a changed address shows as drift.
+// applyServerState writes what the panel reports into data. A network's address is null while the
+// router holds the gateway address and none was configured; otherwise it is the panel's.
 func (r *RouterResource) applyServerState(data *RouterResourceModel, router *client.Router, prior map[int64]routerNetworkModel, diags *diag.Diagnostics) {
 	data.Name = types.StringValue(router.Name)
 	data.Status = types.StringValue(router.Status)
@@ -381,7 +380,7 @@ func (r *RouterResource) applyServerState(data *RouterResourceModel, router *cli
 	} else {
 		data.PublicIPID = types.Int64Null()
 	}
-	if router.Region != "" {
+	if router.Region != "" && (data.Region.IsNull() || data.Region.IsUnknown()) {
 		data.Region = types.StringValue(router.Region)
 	}
 
@@ -390,8 +389,10 @@ func (r *RouterResource) applyServerState(data *RouterResourceModel, router *cli
 	configured := make([]attr.Value, 0, len(nets))
 	attached := make([]attr.Value, 0, len(nets))
 	for _, n := range nets {
+		// The address shows when it was configured, and when the router is off the gateway address
+		// (so that a configuration without an address, which means the gateway, shows the drift).
 		ip := types.StringNull()
-		if p, ok := prior[n.UserNetID]; ok && !p.IP.IsNull() && !p.IP.IsUnknown() {
+		if p, ok := prior[n.UserNetID]; (ok && !p.IP.IsNull() && !p.IP.IsUnknown()) || !n.IsSubnetGateway {
 			ip = types.StringValue(n.RouterIP)
 		}
 		obj, d := types.ObjectValue(routerNetworkAttrTypes, map[string]attr.Value{
@@ -493,17 +494,33 @@ func (r *RouterResource) Update(ctx context.Context, req resource.UpdateRequest,
 		resp.Diagnostics.AddError(summary, routerCreateHint(err, plan.Name.ValueString()))
 	}
 
-	// 1. Outbound internet off first: it blocks removing the public IP (938) and is pointless on a
-	// network about to be detached.
-	current, err = r.setOutbound(ctx, current, wanted, opts, false, true)
+	var wantIP *int64
+	if !plan.PublicIPID.IsNull() && !plan.PublicIPID.IsUnknown() {
+		pid := plan.PublicIPID.ValueInt64()
+		wantIP = &pid
+	}
+	// The panel attaches a public IP only to a router without one (937), and detaches one only
+	// while no network has outbound internet (938): a changed or removed IP is detached first, with
+	// outbound internet off on every network, and the new one attached after.
+	ipLeaves := current.PublicIPID != nil && (wantIP == nil || *wantIP != *current.PublicIPID)
+
+	// 1. Outbound internet off where it goes, or everywhere when the public IP leaves.
+	offTarget := wanted
+	if ipLeaves {
+		offTarget = map[int64]routerNetworkModel{}
+	}
+	current, err = r.setOutbound(ctx, current, offTarget, opts, false, true)
 	if err != nil {
 		fail("Unable to Turn Off Outbound Internet", err)
 		return
 	}
 
-	// 2. One PATCH for the name, the public IP and the network deltas. An address given for a
-	// network the router already holds re-addresses it.
+	// 2. The name, the networks and the public IP's detach (or a first attach) in one PATCH. An
+	// address given for a network the router already holds re-addresses it. A network whose
+	// address is no longer configured goes back to the gateway address: the panel re-addresses
+	// only to an address it is given, so such a network is detached here and attached again below.
 	change := client.UpdateRouterRequest{Region: region, ProjectTag: projectTag, Name: plan.Name.ValueString()}
+	var reset []client.RouterNetworkSpec
 	for _, nid := range sortedIDs(wanted) {
 		w := wanted[nid]
 		h, ok := held[nid]
@@ -512,6 +529,9 @@ func (r *RouterResource) Update(ctx context.Context, req resource.UpdateRequest,
 			change.AddNetworks = append(change.AddNetworks, routerSpec(w))
 		case !w.IP.IsNull() && !w.IP.IsUnknown() && w.IP.ValueString() != h.RouterIP:
 			change.AddNetworks = append(change.AddNetworks, routerSpec(w))
+		case w.IP.IsNull() && !h.IsSubnetGateway:
+			change.RemoveNetworks = append(change.RemoveNetworks, nid)
+			reset = append(reset, routerSpec(w))
 		}
 	}
 	for nid := range held {
@@ -521,12 +541,11 @@ func (r *RouterResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 	sort.Slice(change.RemoveNetworks, func(i, j int) bool { return change.RemoveNetworks[i] < change.RemoveNetworks[j] })
 	switch {
-	case !plan.PublicIPID.IsNull() && !plan.PublicIPID.IsUnknown():
-		pid := plan.PublicIPID.ValueInt64()
-		change.PublicIPID = &pid
-	case current.PublicIPID != nil:
+	case ipLeaves:
 		remove := true
 		change.RemovePublicIP = &remove
+	case wantIP != nil && current.PublicIPID == nil:
+		change.PublicIPID = wantIP
 	}
 	next, err := r.client.UpdateRouter(ctx, id, change, opts)
 	if err != nil {
@@ -535,7 +554,21 @@ func (r *RouterResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 	current = next
 
-	// 3. Outbound internet on, now that the networks and the public IP are in place.
+	// 3. The new public IP and the networks back on their gateway address.
+	if (ipLeaves && wantIP != nil) || len(reset) > 0 {
+		second := client.UpdateRouterRequest{Region: region, ProjectTag: projectTag, Name: plan.Name.ValueString(), AddNetworks: reset}
+		if ipLeaves {
+			second.PublicIPID = wantIP
+		}
+		next, err = r.client.UpdateRouter(ctx, id, second, opts)
+		if err != nil {
+			fail("Unable to Update Router", err)
+			return
+		}
+		current = next
+	}
+
+	// 4. Outbound internet on, now that the networks and the public IP are in place.
 	current, err = r.setOutbound(ctx, current, wanted, opts, true, false)
 	if err != nil {
 		fail("Unable to Set Outbound Internet", err)

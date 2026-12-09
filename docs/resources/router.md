@@ -13,7 +13,7 @@ The platform builds the router's VM after the create; `terraform apply` waits un
 
 On a network, the router takes the network's gateway address unless `ip` names another free address. Only on the gateway address do the network's machines route through the router without configuration, and only there can `outbound_internet` be switched on.
 
-~> **Note:** `name`, `public_ip_id` and the `network` blocks can be changed in place. Changing an `ip` re-addresses the router on that network. Removing `public_ip_id` first switches off outbound internet where it is no longer configured. A router cannot be deleted while a Kubernetes cluster runs on one of its networks.
+~> **Note:** `name`, `public_ip_id` and the `network` blocks can be changed in place. Changing an `ip` re-addresses the router on that network; removing it puts the router back on the gateway address (the network is detached and attached again). Changing or removing `public_ip_id` detaches the old IP first, with outbound internet switched off on every network for the moment, and attaches the new one after. A router is deleted at once, but its machine goes about a minute later: until then the panel refuses to delete its networks and public IP (708), so in the same destroy their deletes are retried for up to four minutes. A router cannot be deleted while a Kubernetes cluster runs on one of its networks.
 
 ## Example Usage
 

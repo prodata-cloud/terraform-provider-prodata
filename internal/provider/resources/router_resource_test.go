@@ -77,6 +77,15 @@ func (p *routerPanel) serve(t *testing.T) http.HandlerFunc {
 			var u client.UpdateRouterRequest
 			_ = json.NewDecoder(r.Body).Decode(&u)
 			p.updates = append(p.updates, u)
+			if u.PublicIPID != nil && p.router.PublicIPID != nil && *p.router.PublicIPID != *u.PublicIPID {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":937,"message":"router has a public IP"}]}`))
+				return
+			}
+			if u.PublicIPID != nil {
+				id := *u.PublicIPID
+				p.router.PublicIPID, p.router.PublicIP = &id, "203.0.113.10"
+			}
 			if u.RemovePublicIP != nil && *u.RemovePublicIP {
 				for _, n := range p.router.Networks {
 					if n.OutboundInternet {
@@ -337,5 +346,68 @@ func TestRouterDelete_DeletesThePublicIPOnlyWhenAsked(t *testing.T) {
 				t.Fatalf("delete of a gone router: %v", resp.Diagnostics)
 			}
 		})
+	}
+}
+
+// Changing the public IP detaches the old one (outbound internet off everywhere first) and attaches
+// the new one after: the panel refuses to attach to a router that holds one (937).
+func TestRouterUpdate_ChangesThePublicIP(t *testing.T) {
+	p := &routerPanel{finalStatus: client.RouterStatusRunning}
+	r := newRouterPanel(t, p)
+	plan, sr := routerValue(t, r, map[string]tftypes.Value{"name": nirStr("edge"), "public_ip_id": nirNum(5)},
+		[]routerNetCfg{{id: 7, outbound: true}})
+	created := routerCreate(t, r, plan, sr)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("create: %v", created.Diagnostics)
+	}
+	p.calls = nil
+	next, _ := routerValue(t, r, map[string]tftypes.Value{"name": nirStr("edge"), "public_ip_id": nirNum(6), "id": nirNum(41),
+		"region": nirStr("TEST"), "project_tag": nirStr("proj")}, []routerNetCfg{{id: 7, outbound: true}})
+	resp := resource.UpdateResponse{State: created.State}
+	r.Update(context.Background(), resource.UpdateRequest{State: created.State, Plan: tfsdk.Plan{Schema: sr.Schema, Raw: next}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("update: %v (calls %v)", resp.Diagnostics, p.calls)
+	}
+	m, nets := routerModel(t, resp.State)
+	if m.PublicIPID.ValueInt64() != 6 || len(nets) != 1 || !nets[0].OutboundInternet.ValueBool() {
+		t.Errorf("state: %+v %+v (calls %v)", m, nets, p.calls)
+	}
+}
+
+// A network whose configured address is dropped goes back to the gateway address.
+func TestRouterUpdate_DroppedAddressGoesBackToTheGateway(t *testing.T) {
+	p := &routerPanel{finalStatus: client.RouterStatusRunning}
+	r := newRouterPanel(t, p)
+	plan, sr := routerValue(t, r, map[string]tftypes.Value{"name": nirStr("edge")}, []routerNetCfg{{id: 8, ip: "10.8.0.20"}})
+	created := routerCreate(t, r, plan, sr)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("create: %v", created.Diagnostics)
+	}
+	next, _ := routerValue(t, r, map[string]tftypes.Value{"name": nirStr("edge"), "id": nirNum(41),
+		"region": nirStr("TEST"), "project_tag": nirStr("proj")}, []routerNetCfg{{id: 8}})
+	resp := resource.UpdateResponse{State: created.State}
+	r.Update(context.Background(), resource.UpdateRequest{State: created.State, Plan: tfsdk.Plan{Schema: sr.Schema, Raw: next}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", resp.Diagnostics)
+	}
+	_, nets := routerModel(t, resp.State)
+	if len(nets) != 1 || !nets[0].IP.IsNull() || p.router.Networks[0].RouterIP != "10.8.0.1" {
+		t.Errorf("want the router back on the gateway: %+v / %+v", nets, p.router.Networks)
+	}
+}
+
+// After an import, a router off the gateway address shows its address, so a configuration naming
+// it plans no change.
+func TestRouterRead_ShowsAnAddressOffTheGateway(t *testing.T) {
+	p := &routerPanel{router: &client.Router{ID: 41, Name: "edge", Status: client.RouterStatusRunning,
+		Networks: []client.RouterNetwork{routerNet(client.RouterNetworkSpec{NetworkID: 8, IP: "10.8.0.20"}), routerNet(client.RouterNetworkSpec{NetworkID: 9})}}}
+	r := newRouterPanel(t, p)
+	st, sr := routerValue(t, r, map[string]tftypes.Value{"id": nirNum(41)}, nil)
+	state := tfsdk.State{Schema: sr.Schema, Raw: st}
+	resp := resource.ReadResponse{State: state}
+	r.Read(context.Background(), resource.ReadRequest{State: state}, &resp)
+	_, nets := routerModel(t, resp.State)
+	if len(nets) != 2 || nets[0].IP.ValueString() != "10.8.0.20" || !nets[1].IP.IsNull() {
+		t.Errorf("networks after import: %+v", nets)
 	}
 }

@@ -297,7 +297,7 @@ func (r *PublicIPResource) Delete(ctx context.Context, req resource.DeleteReques
 		"project_tag": opts.ProjectTag,
 	})
 
-	err := r.client.DeletePublicIP(ctx, ipID, opts)
+	err := deleteWhileStillLinked(ctx, func() error { return r.client.DeletePublicIP(ctx, ipID, opts) })
 	if err != nil {
 		if client.IsNotFound(err) {
 			return

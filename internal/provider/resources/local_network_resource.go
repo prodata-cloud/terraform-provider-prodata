@@ -350,10 +350,12 @@ func (r *LocalNetworkResource) Delete(ctx context.Context, req resource.DeleteRe
 		"project_tag": opts.ProjectTag,
 	})
 
-	err := client.RetryVoidOnBusy(ctx, client.RetryTimeoutShort, func() error {
-		localNetworkWriteMu.Lock()
-		defer localNetworkWriteMu.Unlock()
-		return r.client.DeleteLocalNetwork(ctx, networkID, opts)
+	err := deleteWhileStillLinked(ctx, func() error {
+		return client.RetryVoidOnBusy(ctx, client.RetryTimeoutShort, func() error {
+			localNetworkWriteMu.Lock()
+			defer localNetworkWriteMu.Unlock()
+			return r.client.DeleteLocalNetwork(ctx, networkID, opts)
+		})
 	})
 	if err != nil {
 		if client.IsNotFound(err) {
