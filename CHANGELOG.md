@@ -4,7 +4,7 @@ All notable changes to this provider are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.31.2] - Unreleased
+## [0.31.2] - 2026-12-09
 
 Compatibility with the newer panel API, which already runs on the test environment. Every change keeps working against older panels.
 
