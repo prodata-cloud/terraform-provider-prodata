@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // APIError is a structured error returned by the ProData API.
@@ -69,9 +70,18 @@ func IsOperationStillRunning(err error) bool { return IsAPIError(err, OperationS
 // IsOperationRefused reports the panel's "refused, nothing changed" answer.
 func IsOperationRefused(err error) bool { return IsAPIError(err, OperationRefusedCode) }
 
-// IsProtocolUnavailable reports that a protocol the request needs is switched off in the region.
-// Nothing was changed: it is a final answer, not an unknown outcome.
+// IsProtocolUnavailable reports the panel's 366872: a protocol the request needs is switched off in
+// the region, or the panel could not confirm it (a failed probe of a service behind it).
 func IsProtocolUnavailable(err error) bool { return IsAPIError(err, ProtocolUnavailableCode) }
+
+// IsProtocolSwitchedOff reports a 366872 that names a protocol switched off until the platform's
+// upgrade is complete ("... disabled until ..."): nothing was changed and nothing will be until the
+// switch, a final answer. A 366872 with another text is a probe that failed to reach a service of a
+// protocol that may well be on, and says nothing final.
+func IsProtocolSwitchedOff(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.HasCode(ProtocolUnavailableCode) && strings.Contains(apiErr.Message, "disabled until")
+}
 
 // IsAPIError reports whether err is (or wraps) an APIError with the given code.
 func IsAPIError(err error, code int) bool {

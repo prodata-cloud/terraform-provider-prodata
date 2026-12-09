@@ -25,7 +25,7 @@ All notable changes to this provider are documented here. The format is based on
 - `prodata_s3_bucket`: creation with a name that is already in use reports API error `626` without adopting the bucket or modifying its ACL. Existing buckets require explicit import.
 - Load balancer provisioning failures include the platform reason when available.
 - `prodata_volume_attachment`: a cancelled or refused attach, which the panel reports as `DELETED` with direction `ATTACH`, is accepted as absent and released instead of blocking the resource.
-- Where the panel has recoverable power and gateway operations switched off (code `366872`), resizing a running VM, `reboot_after_attach` and `prodata_vm_gateway` (with `configure_guest = false`) fall back to the plain stop/start and gateway write. `configure_guest = true` fails with an explanation. Codes `366871` and `366872` are treated as final refusals, not unknown outcomes.
+- Where the panel has recoverable power and gateway operations switched off (code `366872`), resizing a running VM, `reboot_after_attach` and `prodata_vm_gateway` (with `configure_guest = false`) fall back to the plain stop/start and gateway write. `configure_guest = true` fails with an explanation. A refusal (`366871`) and a switched-off protocol are final answers; a `366872` from a failed check of the protocol is neither a reason to fall back nor a final answer.
 - `prodata_kubernetes_cluster`: a cluster created through the durable creation API reads its kubeconfig from the credentials endpoint and warns that a generated SSH private key is not handed out.
 
 ## [0.31.2] - Unreleased

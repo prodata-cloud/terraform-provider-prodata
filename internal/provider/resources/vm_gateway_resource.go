@@ -706,6 +706,10 @@ func (r *VmGatewayResource) apply(ctx context.Context, data *VmGatewayResourceMo
 		if r.legacyGatewayAllowed(data, err) {
 			tflog.Warn(ctx, "Recoverable gateway operations are switched off in this region; changing the gateway the plain way",
 				map[string]any{"vm_id": vmID})
+			// A finished operation of the recoverable protocol is history once the gateway is written
+			// the plain way: kept, it would be read back on delete and stand for a gateway no longer set.
+			data.PlatformOperationUUID = types.StringNull()
+			data.PlatformOperationStatus = types.StringNull()
 			return r.applyLegacy(ctx, data, change)
 		}
 		diags.AddError("Recoverable Gateway Operations Unavailable", gatewayUnavailableDetail(data, err))
@@ -945,16 +949,17 @@ func (r *VmGatewayResource) submitPlatformOperation(ctx context.Context, data *V
 	return out.Result, nil
 }
 
-// legacyGatewayAllowed: a region with recoverable gateway operations switched off (366872) still
+// legacyGatewayAllowed: a region with recoverable gateway operations switched off (366872, "...
+// disabled until ..."; not a failed probe of a protocol that may be on) still
 // takes the plain gateway write (PUT /vms/{id}/gateway) the provider used before them, as long as
 // the guest is not to be configured (which only the recoverable protocol does) and no known
 // operation of ours is still open.
 func (r *VmGatewayResource) legacyGatewayAllowed(data *VmGatewayResourceModel, err error) bool {
-	return client.IsProtocolUnavailable(err) && !data.ConfigureGuest.ValueBool() && !gatewayOperationPending(data)
+	return client.IsProtocolSwitchedOff(err) && !data.ConfigureGuest.ValueBool() && !gatewayOperationPending(data)
 }
 
 func gatewayUnavailableDetail(data *VmGatewayResourceModel, err error) string {
-	if client.IsProtocolUnavailable(err) && data.ConfigureGuest.ValueBool() {
+	if client.IsProtocolSwitchedOff(err) && data.ConfigureGuest.ValueBool() {
 		return "Guest network configuration is not available in this region yet: the panel has the recoverable " +
 			"gateway protocol switched off. Set configure_guest = false to change only the platform gateway. " + err.Error()
 	}

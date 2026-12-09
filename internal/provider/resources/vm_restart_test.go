@@ -52,6 +52,8 @@ type vmPanel struct {
 	lostAnswer  map[string]answer
 	// hanging holds the calls of an operation until the client gives up on them.
 	hanging map[string]bool
+	// messages gives the text of a failure by its code; "refused" otherwise.
+	messages map[int]string
 	// lostLag, when positive, makes a lost reply behave as the real panel's can: the refusal takes
 	// the panel's status write back with it, so the status reads go on reporting the old status for
 	// lostLag more reads, until the panel's mirror of the hypervisor catches up. Meanwhile a repeat of
@@ -315,7 +317,7 @@ func (p *vmPanel) failWith(w http.ResponseWriter, a answer) {
 		w.WriteHeader(a.status)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": false, "data": nil,
-			"errors": []map[string]any{{"code": a.code, "message": "refused"}},
+			"errors": []map[string]any{{"code": a.code, "message": p.failMessage(a.code)}},
 		})
 	}
 }
@@ -1495,4 +1497,12 @@ func TestVMRestartWaitingFor(t *testing.T) {
 			t.Errorf("vmRestartWaitingFor(%v, %v) = %q, want %q", tc.phase, tc.sawStopped, got, tc.want)
 		}
 	}
+}
+
+// failMessage is the text of a failure with code; "refused" unless the test set one.
+func (p *vmPanel) failMessage(code int) string {
+	if m, ok := p.messages[code]; ok {
+		return m
+	}
+	return "refused"
 }

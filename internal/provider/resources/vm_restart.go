@@ -90,19 +90,21 @@ func inconclusive(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return true
 	}
-	// A protocol switched off in the region and a refusal both say that nothing was changed.
-	if apiErr.HasCode(client.ProtocolUnavailableCode) || apiErr.HasCode(client.OperationRefusedCode) {
+	// A refusal and a protocol switched off in the region both say that nothing was changed. A
+	// 366872 of a failed probe does not: it stays unknown, as any 503.
+	if apiErr.HasCode(client.OperationRefusedCode) || client.IsProtocolSwitchedOff(err) {
 		return false
 	}
 	return apiErr.HasCode(627) || apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == http.StatusTooManyRequests
 }
 
 // requireRestartProtocol checks that the panel restarts the VM the recoverable way. Where the region
-// has that protocol switched off (366872), the panel stops and starts a VM the plain way it did before
-// the protocol existed, so the restart goes on that way, without the protocol's recovery guarantees.
+// has that protocol switched off (366872, "... disabled until ..."), the panel stops and starts a VM
+// the plain way it did before the protocol existed, so the restart goes on that way, without the
+// protocol's recovery guarantees. A failed probe of the protocol is no such answer and stops it.
 func requireRestartProtocol(ctx context.Context, c *client.Client, vmID int64, opts *client.RequestOpts) error {
 	err := c.RequireVmPowerOperations(ctx, vmID, opts)
-	if client.IsProtocolUnavailable(err) {
+	if client.IsProtocolSwitchedOff(err) {
 		tflog.Warn(ctx, "Recoverable power operations are switched off in this region; restarting the VM with a plain stop and start",
 			map[string]any{"vm_id": vmID})
 		return nil
