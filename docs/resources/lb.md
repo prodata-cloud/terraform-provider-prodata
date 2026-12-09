@@ -112,6 +112,9 @@ resource "prodata_lb" "ingress" {
 - `region` (String) Region ID. If omitted, uses the provider's default region. Changing this forces a new resource.
 - `project_tag` (String) Project tag the load balancer belongs to. If omitted, uses the provider default. Changing this forces a new resource.
 - `description` (String) Free-form description. Updated in place. **Not configurable for CCM load balancers** — see note above.
+- `proxy_protocol` (Boolean) Send the PROXY protocol (v1) header to the backends, so they see the client's address. TCP load balancers with `backend_group.vm_ids` only; requires a panel that supports it (against an older panel the create warns and a later update fails, instead of the setting being silently ignored). Omitted, the load balancer keeps what it has (off for a new one), so a header switched on in the panel stays on. Updated in place.
+- `reserved_ip_pool_id` (Number) ID of a public IP kept from a deleted load balancer (`keep_public_ip_on_destroy`) to give this external load balancer instead of a new one. Load balancers with `backend_group.vm_ids` only. The panel does not report it, so setting it on an imported load balancer, or removing it, only records that; changing it to another IP forces a new resource.
+- `keep_public_ip_on_destroy` (Boolean) Keep the public IP when the load balancer is destroyed, reserved for a later load balancer (`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the platform's default, which releases the IP unless it is reserved (an IP taken through `reserved_ip_pool_id` stays reserved, so a replacement can take it again). Changing it alone sends nothing to the panel.
 - `timeouts` (Object) See [Timeouts](#timeouts) below.
 
 ### Attribute Reference

@@ -164,8 +164,10 @@ func (p *ProDataProvider) Configure(ctx context.Context, req provider.ConfigureR
 func (p *ProDataProvider) Resources(ctx context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		resources.NewVolumeResource,
+		resources.NewAsgResource,
 		resources.NewLocalNetworkResource,
 		resources.NewLocalNetworkAttachmentResource,
+		resources.NewRouterResource,
 		resources.NewVmGatewayResource,
 		resources.NewPublicIPResource,
 		resources.NewPublicIPAttachmentResource,
