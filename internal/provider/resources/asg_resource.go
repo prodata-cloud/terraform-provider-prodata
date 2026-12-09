@@ -26,9 +26,11 @@ import (
 )
 
 var (
-	_ resource.Resource                = &AsgResource{}
-	_ resource.ResourceWithConfigure   = &AsgResource{}
-	_ resource.ResourceWithImportState = &AsgResource{}
+	_ resource.Resource                   = &AsgResource{}
+	_ resource.ResourceWithConfigure      = &AsgResource{}
+	_ resource.ResourceWithImportState    = &AsgResource{}
+	_ resource.ResourceWithModifyPlan     = &AsgResource{}
+	_ resource.ResourceWithValidateConfig = &AsgResource{}
 )
 
 var (
@@ -99,16 +101,18 @@ func (r *AsgResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp
 				PlanModifiers:       keep,
 			},
 			"region": schema.StringAttribute{
-				MarkdownDescription: "Region ID, the provider's when omitted. The group is built in its network's region. Changing it forces a new resource.",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Region ID the calls are made in, the provider's when omitted. It must be the network's region, " +
+					"where the group is built; it is checked when the group is created.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"project_tag": schema.StringAttribute{
-				MarkdownDescription: "Project tag, the provider's when omitted. It must be the network's project. Changing it forces a new resource.",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Project tag, the provider's when omitted. It must be the network's project, where the group " +
+					"is built; it is checked when the group is created. Changing it forces a new resource.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Name: 3–63 letters, digits and hyphens, with at least one letter; unique in the project and region. Updated in place.",
@@ -336,6 +340,18 @@ func (r *AsgResource) Create(ctx context.Context, req resource.CreateRequest, re
 		p := plan.ScalingPolicy.wire()
 		wire.ScalingPolicy = &p
 	}
+	// The panel builds the group in its network's project and region, whatever the call is scoped
+	// to; a group outside the scope would be found by no later read. The network must be in it.
+	if _, err := r.client.GetLocalNetwork(ctx, plan.NetworkID.ValueInt64(), opts); err != nil {
+		if client.IsNotFound(err) {
+			resp.Diagnostics.AddAttributeError(path.Root("network_id"), "Network not in the group's project and region",
+				fmt.Sprintf("Local network %d is not in project %q, region %q. The group is built in its network's project and region: "+
+					"set project_tag and region to the network's.", plan.NetworkID.ValueInt64(), opts.ProjectTag, opts.Region))
+			return
+		}
+		resp.Diagnostics.AddError("Unable to Check the Network", err.Error())
+		return
+	}
 	// Not retried: a create the panel recorded before failing would be refused as a taken name.
 	g, err := r.client.CreateAutoScalingGroup(ctx, wire, opts)
 	if err != nil {
@@ -503,7 +519,7 @@ func (r *AsgResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 		switch {
 		case err != nil && gone(err):
 			return
-		case err != nil && ctx.Err() == nil && client.IsRetryableTransient(err):
+		case err != nil && (ctx.Err() != nil || client.IsRetryableTransient(err)):
 		case err != nil:
 			resp.Diagnostics.AddError("Unable to Confirm Auto Scaling Group Deletion", err.Error())
 			return
@@ -527,4 +543,45 @@ func (r *AsgResource) ImportState(ctx context.Context, req resource.ImportStateR
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
+}
+
+// ValidateConfig checks the sizes against each other where they are known.
+func (r *AsgResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg asgResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || cfg.MinSize.IsUnknown() || cfg.MaxSize.IsUnknown() || cfg.MinSize.IsNull() || cfg.MaxSize.IsNull() {
+		return
+	}
+	lo, hi := cfg.MinSize.ValueInt64(), cfg.MaxSize.ValueInt64()
+	if lo > hi {
+		resp.Diagnostics.AddAttributeError(path.Root("min_size"), "min_size above max_size", fmt.Sprintf("min_size %d is above max_size %d.", lo, hi))
+		return
+	}
+	if !cfg.DesiredSize.IsNull() && !cfg.DesiredSize.IsUnknown() {
+		if d := cfg.DesiredSize.ValueInt64(); d < lo || d > hi {
+			resp.Diagnostics.AddAttributeError(path.Root("desired_size"), "desired_size outside the sizes",
+				fmt.Sprintf("desired_size %d must be between min_size %d and max_size %d.", d, lo, hi))
+		}
+	}
+}
+
+// ModifyPlan plans an unconfigured desired_size the way the panel moves it: a new min_size or
+// max_size pulls the current size into the new range.
+func (r *AsgResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return
+	}
+	var cfg, plan, state asgResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !cfg.DesiredSize.IsNull() || plan.MinSize.IsUnknown() || plan.MaxSize.IsUnknown() || state.DesiredSize.IsNull() {
+		return
+	}
+	lo, hi := plan.MinSize.ValueInt64(), plan.MaxSize.ValueInt64()
+	if lo > hi {
+		return
+	}
+	desired := min(max(state.DesiredSize.ValueInt64(), lo), hi)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("desired_size"), types.Int64Value(desired))...)
 }

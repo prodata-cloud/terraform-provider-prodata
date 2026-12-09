@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,8 @@ type asgPanel struct {
 	userData string
 	bodies   []string // "METHOD path body" of every write
 	drains   int      // GETs that still find a deleting group
+	// foreignNetwork makes network 7 belong to another project.
+	foreignNetwork bool
 }
 
 func (p *asgPanel) client(t *testing.T) *client.Client {
@@ -70,6 +73,17 @@ func (p *asgPanel) client(t *testing.T) *client.Client {
 				p.policy = map[string]any{"targetPercent": pol["targetPercent"], "cooldownSeconds": 300, "warmupSeconds": 120, "enabled": pol["enabled"]}
 			}
 			ok(p.group)
+		case r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/v2/local-networks/7":
+			if r.URL.Query().Get("region") != "TEST" {
+				t.Errorf("network check without the region: %s", r.URL.RequestURI())
+			}
+			if p.foreignNetwork {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":703,"message":"not found"}]}`))
+				return
+			}
+			ok(map[string]any{"id": 7, "name": "app", "cidr": "10.0.0.0/24", "gateway": "10.0.0.1"})
 		case p.group == nil:
 			notFound()
 		case r.Method == http.MethodGet && r.URL.Path == base+"/61":
@@ -88,6 +102,17 @@ func (p *asgPanel) client(t *testing.T) *client.Client {
 					p.group[k] = v
 				}
 			}
+			// The panel pulls desired into the new range (AsgService.updateAsg, Math.clamp).
+			num := func(k string) float64 {
+				switch v := p.group[k].(type) {
+				case float64:
+					return v
+				case int:
+					return float64(v)
+				}
+				return 0
+			}
+			p.group["desiredSize"] = min(max(num("desiredSize"), num("minSize")), num("maxSize"))
 			if tmpl, set := body["memberTemplate"].(map[string]any); set {
 				if s, isStr := tmpl["userData"].(string); isStr {
 					p.userData = s
@@ -327,7 +352,7 @@ func TestAsgDelete_WaitsForTheDrain(t *testing.T) {
 	}
 }
 
-func TestAsgRead_GoneOrDeletingLeavesState(t *testing.T) {
+func TestAsgRead_GoneOrDeletingIsRemovedFromState(t *testing.T) {
 	for _, deleting := range []bool{false, true} {
 		p := &asgPanel{drains: 5}
 		r := &AsgResource{client: p.client(t)}
@@ -344,5 +369,47 @@ func TestAsgRead_GoneOrDeletingLeavesState(t *testing.T) {
 		if resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
 			t.Errorf("deleting=%v: %v, state kept", deleting, resp.Diagnostics)
 		}
+	}
+}
+
+// A min_size raised above the current size: the plan already shows desired_size where the panel
+// will put it, so the apply is consistent with it.
+func TestAsgModifyPlan_DesiredFollowsTheNewMinimum(t *testing.T) {
+	typ, sr := asgSchemaType(t)
+	p := &asgPanel{}
+	r := &AsgResource{client: p.client(t)}
+	st := asgCreate(t, r, asgCfg{cpu: 2})
+	cfg, _ := asgPlan(t, asgCfg{cpu: 2})
+	var vals map[string]tftypes.Value
+	if err := cfg.As(&vals); err != nil {
+		t.Fatal(err)
+	}
+	vals["min_size"] = nirNum(3)
+	vals["desired_size"] = tftypes.NewValue(tftypes.Number, nil)
+	config := tftypes.NewValue(typ, vals)
+	var prior map[string]tftypes.Value
+	if err := st.Raw.As(&prior); err != nil {
+		t.Fatal(err)
+	}
+	planVals := maps.Clone(vals) // NewValue keeps the map: the config must not see the plan's value
+	planVals["desired_size"] = prior["desired_size"]
+	plan := tfsdk.Plan{Schema: sr.Schema, Raw: tftypes.NewValue(typ, planVals)}
+	resp := resource.ModifyPlanResponse{Plan: plan}
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: config}, State: st, Plan: plan}, &resp)
+	var m asgResourceModel
+	resp.Plan.Get(context.Background(), &m)
+	if m.DesiredSize.ValueInt64() != 3 {
+		t.Errorf("planned desired_size %v, want 3 (%v)", m.DesiredSize, resp.Diagnostics)
+	}
+}
+
+func TestAsgCreate_RefusesANetworkOutsideTheScope(t *testing.T) {
+	p := &asgPanel{foreignNetwork: true}
+	r := &AsgResource{client: p.client(t)}
+	plan, sr := asgPlan(t, asgCfg{cpu: 2})
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sr.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Schema: sr.Schema, Raw: plan}}, &resp)
+	if !resp.Diagnostics.HasError() || p.group != nil {
+		t.Fatalf("want a refusal before the create: %v / %v", resp.Diagnostics, p.group)
 	}
 }

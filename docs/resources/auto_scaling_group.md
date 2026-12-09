@@ -11,7 +11,7 @@ An auto scaling group: a fleet of identical VMs on one local network that the pl
 
 The group is built in the region and project of `network_id`; `project_tag` must be that project. `max_size` members' worth of capacity is reserved against the quota when the group is created or its ceiling raised.
 
-~> **Note:** `name`, `description`, the sizes, `member_template` and `scaling_policy` are updated in place; a changed `member_template` applies to members built from then on. Changing `image_id`, `network_id`, `region` or `project_tag` forces a new resource. Destroying the group drains its members first: the delete waits until the group is gone (`timeouts.delete`, default 30 minutes).
+~> **Note:** `name`, `description`, the sizes, `member_template` and `scaling_policy` are updated in place; a changed `member_template` applies to members built from then on. Changing `image_id`, `network_id` or `project_tag` forces a new resource. A new `min_size` or `max_size` pulls an unconfigured `desired_size` into the new range, as the platform does, and the plan shows it. Destroying the group drains its members first: the delete waits until the group is gone (`timeouts.delete`, default 30 minutes).
 
 ## Example Usage
 
@@ -61,8 +61,8 @@ resource "prodata_auto_scaling_group" "web" {
 
 ### Optional
 
-- `region` (String) Region ID, the provider's when omitted. The group is built in its network's region. Changing it forces a new resource.
-- `project_tag` (String) Project tag, the provider's when omitted. It must be the network's project. Changing it forces a new resource.
+- `region` (String) Region ID the calls are made in, the provider's when omitted. It must be the network's region, where the group is built; it is checked when the group is created.
+- `project_tag` (String) Project tag, the provider's when omitted. It must be the network's project, where the group is built; it is checked when the group is created. Changing it forces a new resource.
 - `description` (String) Description, up to 1024 characters. Updated in place.
 - `desired_size` (Number) Members wanted now, between `min_size` and `max_size`; `min_size` when omitted. With a `scaling_policy` the platform moves it, so leave it unset there: a configured value is set back on every apply.
 - `scaling_policy` (Attributes) CPU target tracking: the platform adds members above `target_percent` average CPU and removes them below it. Removing the block removes the policy. Attributes:
