@@ -218,8 +218,10 @@ func (r *VmResource) Schema(ctx context.Context, req resource.SchemaRequest, res
 				MarkdownDescription: "Allow `private_ip` to be the local network's gateway address, for a VM that is to be the " +
 					"network's gateway (a NAT, VPN or firewall VM). Unset or `false`: the gateway address is refused. The network " +
 					"must belong to the VM's project and nothing may hold the address (a platform router or another VM, even one " +
-					"in error). Used when the VM is created; changing it alone changes nothing. It does not set up routing or " +
-					"forwarding inside the VM.",
+					"in error). Used only when the VM is created: changing it alone changes nothing, and a move to another " +
+					"network (`local_network_id`) cannot take that network's gateway address. Without a public IP the VM gets " +
+					"no default route of its own. Routing and forwarding inside the VM are yours to set up, and a security " +
+					"group on its local interface drops the traffic it forwards.",
 				Optional: true,
 			},
 			"public_ip_id": schema.Int64Attribute{
