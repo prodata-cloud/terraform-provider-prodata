@@ -918,10 +918,21 @@ func (r *K8sClusterResource) Create(ctx context.Context, req resource.CreateRequ
 		"name": wire.ClusterName, "region": region, "project_tag": projectTag, "ha": wire.IsHA,
 	})
 
-	// RetryOnBusy covers transient 503 (capacity); it deliberately does not retry
-	// 627. The create endpoint is not idempotent, but it errors before persisting
-	// on a duplicate name, and we adopt-checked above.
-	created, err := client.RetryOnBusy(ctx, client.RetryTimeoutLong, func() (*client.Cluster, error) {
+	// retryKuberOnBusy covers transient 503 (capacity); it deliberately does not retry
+	// 627. The create endpoint is not idempotent: a newer panel may answer 503 after it has
+	// already recorded the cluster. The name was checked free above, so a cluster of that
+	// name that appears before a retry is the one this create made: adopt it instead of
+	// sending the create again.
+	attempt := 0
+	created, err := retryKuberOnBusy(ctx, client.RetryTimeoutLong, func() (*client.Cluster, error) {
+		attempt++
+		if attempt > 1 {
+			if found, ferr := r.findClusterByName(ctx, plan.Name.ValueString(), opts); ferr == nil && found != nil {
+				tflog.Info(ctx, "The cluster was recorded despite a 503 on create; adopting it",
+					map[string]any{"id": found.ID, "status": found.Status})
+				return found, nil
+			}
+		}
 		return r.c.CreateCluster(ctx, wire, opts)
 	})
 	if err != nil {

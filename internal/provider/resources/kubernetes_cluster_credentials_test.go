@@ -508,6 +508,12 @@ type credPanel struct {
 	// GET /getClusterKubeconfig/313 answers with credReply (HTTP status, body).
 	newer     bool
 	credReply [2]any
+
+	// createBusy makes createCluster record the cluster and still answer 503, as a newer
+	// panel's preflight can; a recorded cluster is listed by getClusters.
+	createBusy bool
+	recorded   bool
+	creates    int
 }
 
 // makeNewer turns p into a panel with the kubeconfig endpoint (see credPanel.newer) whose
@@ -563,7 +569,23 @@ func newCredPanel(t *testing.T) (*client.Client, *credPanel) {
 			data = []map[string]any{{"id": 7, "cpu": 2, "ram": 4, "ssd": 20, "isHa": false}}
 		case r.Method == http.MethodGet && r.URL.Path == base+"/getClusters":
 			data = []any{}
+			p.mu.Lock()
+			if p.recorded {
+				data = []any{bodyOf(view)}
+			}
+			p.mu.Unlock()
 		case r.Method == http.MethodPost && r.URL.Path == base+"/createCluster":
+			p.mu.Lock()
+			p.creates++
+			p.recorded = true
+			busy := p.createBusy
+			p.mu.Unlock()
+			if busy {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"data":null,"errors":[{"code":503,"message":"Cluster creation preflight is unavailable"}]}`))
+				return
+			}
 			data = credClusterBody(credClusterView{status: "NEW", version: view.version})
 			if newer {
 				data = bodyOf(credClusterView{status: "NEW", version: view.version})
@@ -1064,5 +1086,34 @@ func TestUpdate_VersionChangeIsSerializedWithOtherClusterOperations(t *testing.T
 	}
 	if clusterLockHeld(313) {
 		t.Error("the cluster lock must be released when the update returns")
+	}
+}
+
+func TestCreate_ClusterRecordedDespiteA503IsAdopted(t *testing.T) {
+	c, panel := newCredPanel(t)
+	panel.mu.Lock()
+	panel.createBusy = true
+	panel.mu.Unlock()
+	_, sch := k8sObjType(t)
+	plan := k8sRaw(t, map[string]tftypes.Value{
+		"name": nirStr("tfc"), "kubernetes_version": nirStr("v1.31.4"),
+		"high_availability": credBool(false), "network_id": nirNum(7),
+		"pod_cidr": nirStr("10.244.0.0/16"), "master_flavor_id": nirNum(7),
+		"ssh_access_enabled": credBool(false), "public_endpoint_enabled": credBool(false),
+	})
+	req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch, Raw: plan}}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	(&K8sClusterResource{c: c}).Create(context.Background(), req, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	if m := credStateModel(t, resp.State); m.ID.ValueInt64() != 313 {
+		t.Errorf("id = %v, want the recorded cluster 313", m.ID)
+	}
+	panel.mu.Lock()
+	defer panel.mu.Unlock()
+	if panel.creates != 1 {
+		t.Errorf("createCluster sent %d times; a recorded cluster must not be created again", panel.creates)
 	}
 }

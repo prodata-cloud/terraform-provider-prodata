@@ -406,6 +406,20 @@ func IsKuberNotFound(err error) bool {
 	return false
 }
 
+// IsKuberFeatureDisabled reports a 503 by which a newer panel says the operation is switched
+// off until its upgrade is complete ("Durable cluster creation requires the upgraded controller
+// and services", "Durable pool lifecycle is disabled until ...", code 366872). Waiting a few
+// minutes does not change that, so it must not be retried like a capacity 503.
+func IsKuberFeatureDisabled(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	return apiErr.HasCode(366872) ||
+		strings.Contains(apiErr.Message, "requires the upgraded controller") ||
+		strings.Contains(apiErr.Message, "disabled until")
+}
+
 // IsVersionUnavailable reports whether err is the "version not available in this
 // region" error (code 757, G10).
 func IsVersionUnavailable(err error) bool { return IsAPIError(err, 757) }
@@ -424,14 +438,44 @@ func KuberErrorDetail(err error) string {
 			return "The X-Region could not be resolved. Check the provider/region configuration."
 		case apiErr.HasCode(645):
 			return "The project tag could not be resolved. Check the provider/project configuration."
+		case apiErr.HasCode(714):
+			return "The API key is not allowed to do this: Kubernetes operations need an API key with " +
+				"Kubernetes write access to the cluster's project. (" + apiErr.Message + ")"
+		case apiErr.HasCode(932):
+			return "The cluster's network has no router. Connect the network to a router in the ProData " +
+				"console (clusters reach the image registry through it), then apply again. (" + apiErr.Message + ")"
+		case apiErr.HasCode(785), apiErr.HasCode(1006), apiErr.HasCode(1005):
+			return "The network's router is not ready for the cluster yet. Wait a minute and apply again. (" +
+				apiErr.Message + ")"
+		case apiErr.HasCode(933):
+			return "The cluster's network has no free address left for the router. Free an address in the " +
+				"network or use another network. (" + apiErr.Message + ")"
+		case apiErr.HasCode(1007), apiErr.HasCode(1009):
+			return "This is not available in the region yet; contact ProData support. (" + apiErr.Message + ")"
+		case apiErr.HasCode(961):
+			return "Another operation on this cluster is still being settled by the panel. Wait a few " +
+				"minutes and apply again. (" + apiErr.Message + ")"
 		}
 		switch {
+		case IsKuberFeatureDisabled(err):
+			return "The panel has this Kubernetes operation switched off in this region until its upgrade " +
+				"is complete. Try again later or contact ProData support. (" + apiErr.Message + ")"
 		case strings.Contains(apiErr.Message, "Cluster with this name already exist"):
 			return "A Kubernetes cluster with this name already exists in this region. Choose a different name."
-		case strings.Contains(apiErr.Message, "Node pool with this name already exists"):
-			return "A node pool with this name already exists in this cluster. Choose a different name."
+		case strings.Contains(apiErr.Message, "Node pool with this name already exists"),
+			strings.Contains(apiErr.Message, "Pool name is already owned"):
+			return "A node pool with this name already exists in this cluster or is still being created. " +
+				"Import it (terraform import) or choose a different name."
 		case strings.Contains(apiErr.Message, "Cannot delete master node pool"):
 			return "This node pool is a control-plane (master) pool and cannot be deleted via this resource."
+		case strings.Contains(apiErr.Message, "Another cluster mutation is active"):
+			return "Another operation on this cluster is still running. Wait until it finishes and apply again."
+		case strings.Contains(apiErr.Message, "must converge before"):
+			return "The cluster is still settling (for example, a node pool is not ready yet). Wait until " +
+				"the cluster and its pools are ready and apply again. (" + apiErr.Message + ")"
+		case strings.Contains(apiErr.Message, "can only move to a newer patch or to the next minor version"):
+			return "Kubernetes can only be upgraded to a newer patch of the same minor version or to the " +
+				"next minor version; it cannot skip a minor version or go back."
 		}
 	}
 	return err.Error()
