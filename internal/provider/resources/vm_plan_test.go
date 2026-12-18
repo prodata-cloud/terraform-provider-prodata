@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"terraform-provider-prodata/internal/client"
+
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -16,14 +18,19 @@ import (
 
 // vmPlanProvider serves only prodata_vm, so that a plan goes through the framework the way it does
 // under Terraform: the unknown marking of computed attributes, the plan modifiers of the
-// attributes, then ModifyPlan.
-type vmPlanProvider struct{}
+// attributes, then ModifyPlan. With a client, ModifyPlan can read the VM from the panel.
+type vmPlanProvider struct {
+	client *client.Client
+}
 
 func (vmPlanProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
 	resp.TypeName = "prodata"
 }
 func (vmPlanProvider) Schema(context.Context, provider.SchemaRequest, *provider.SchemaResponse) {}
-func (vmPlanProvider) Configure(context.Context, provider.ConfigureRequest, *provider.ConfigureResponse) {
+func (p vmPlanProvider) Configure(_ context.Context, _ provider.ConfigureRequest, resp *provider.ConfigureResponse) {
+	if p.client != nil {
+		resp.ResourceData = p.client
+	}
 }
 func (vmPlanProvider) Resources(context.Context) []func() resource.Resource {
 	return []func() resource.Resource{NewVmResource}
@@ -65,6 +72,13 @@ type vmPlanner struct {
 
 func newVMPlanner(t *testing.T) *vmPlanner {
 	t.Helper()
+	return newVMPlannerWith(t, nil)
+}
+
+// newVMPlannerWith is newVMPlanner for a provider that is configured with c: ModifyPlan reads the
+// VM from the panel c talks to. With a nil c the provider has no client, as before it is configured.
+func newVMPlannerWith(t *testing.T, c *client.Client) *vmPlanner {
+	t.Helper()
 	s := vmSchema(t)
 	typ, ok := s.Type().TerraformType(context.Background()).(tftypes.Object)
 	if !ok {
@@ -76,7 +90,24 @@ func newVMPlanner(t *testing.T) *vmPlanner {
 			computed[name] = true
 		}
 	}
-	return &vmPlanner{t: t, server: providerserver.NewProtocol6(vmPlanProvider{})(), typ: typ, computed: computed}
+	server := providerserver.NewProtocol6(vmPlanProvider{client: c})()
+	if c != nil {
+		empty := tftypes.Object{AttributeTypes: map[string]tftypes.Type{}}
+		config, err := tfprotov6.NewDynamicValue(empty, tftypes.NewValue(empty, map[string]tftypes.Value{}))
+		if err != nil {
+			t.Fatalf("encoding the provider config: %v", err)
+		}
+		resp, err := server.ConfigureProvider(context.Background(), &tfprotov6.ConfigureProviderRequest{Config: &config})
+		if err != nil {
+			t.Fatalf("ConfigureProvider: %v", err)
+		}
+		for _, d := range resp.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				t.Fatalf("ConfigureProvider: %s: %s", d.Summary, d.Detail)
+			}
+		}
+	}
+	return &vmPlanner{t: t, server: server, typ: typ, computed: computed}
 }
 
 // object turns attribute values into an object value of the schema: attributes that are not given
@@ -433,5 +464,90 @@ func TestVmPlan_UpdateTimeoutForAMove(t *testing.T) {
 				t.Errorf("refused = %v, want %v (errors %v)", gotRefused, tc.refused, got.errors)
 			}
 		})
+	}
+}
+
+func hasWarning(warnings []string, prefix string) bool {
+	for _, w := range warnings {
+		if strings.HasPrefix(w, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// AC-104: the plan warns that a running VM will be stopped and started when its cpu cannot change on
+// the fly: a decrease, and a VM without the function.
+func TestVmPlan_AC104_WarnsWhenTheChangeStopsTheVM(t *testing.T) {
+	cases := []struct {
+		name    string
+		enabled bool
+		cpu     int64 // in the state and on the panel
+		to      int64
+	}{
+		{"function enabled, 4 cores to 2", true, 4, 2},
+		{"function not enabled, 2 cores to 8", false, 2, 8},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m := newMovePanel(t, "RUNNING")
+			m.setHotplug(tc.enabled)
+			m.setResources(tc.cpu, 4)
+			p := newVMPlannerWith(t, c)
+
+			got := p.plan(vmState().with("cpu_cores", vmNum(tc.cpu)), vmConfig().with("cpu_cores", vmNum(tc.to)))
+
+			if len(got.errors) > 0 {
+				t.Fatalf("unexpected errors: %v", got.errors)
+			}
+			if !hasWarning(got.warnings, resizeStopSummary) {
+				t.Errorf("warnings %v do not say that the running VM is stopped and started", got.warnings)
+			}
+			checkPlannedString(t, "status", got.planned["status"], unknownMarker)
+		})
+	}
+}
+
+// AC-105: an increase up to the limit gives no warning. The status is left for apply all the same:
+// apply decides again on the VM as it is then.
+func TestVmPlan_AC105_NoWarningForAnIncreaseWithinTheLimit(t *testing.T) {
+	c, m := newMovePanel(t, "RUNNING")
+	m.setHotplug(true)
+	p := newVMPlannerWith(t, c)
+
+	got := p.plan(vmState(), vmConfig().with("cpu_cores", vmNum(16)))
+
+	if len(got.errors) > 0 || len(got.warnings) > 0 {
+		t.Fatalf("errors %v, warnings %v; want none", got.errors, got.warnings)
+	}
+	checkPlannedString(t, "status", got.planned["status"], unknownMarker)
+}
+
+// A plan that cannot read the VM plans the change as before: status left for apply, no warning of
+// its own.
+func TestVmPlan_ResizeWhenTheVMCannotBeRead(t *testing.T) {
+	c, m := newMovePanel(t, "RUNNING")
+	m.setHotplug(true)
+	m.failReadsLike(true)
+	p := newVMPlannerWith(t, c)
+
+	got := p.plan(vmState(), vmConfig().with("cpu_cores", vmNum(4)))
+
+	if len(got.errors) > 0 || len(got.warnings) > 0 {
+		t.Fatalf("errors %v, warnings %v; want none", got.errors, got.warnings)
+	}
+	checkPlannedString(t, "status", got.planned["status"], unknownMarker)
+}
+
+// A stopped VM is not stopped by the change: no warning.
+func TestVmPlan_NoWarningForAStoppedVM(t *testing.T) {
+	c, m := newMovePanel(t, "STOPPED")
+	m.setHotplug(false)
+	p := newVMPlannerWith(t, c)
+
+	got := p.plan(vmState().with("status", vmStr("STOPPED")), vmConfig().with("cpu_cores", vmNum(4)))
+
+	if len(got.errors) > 0 || len(got.warnings) > 0 {
+		t.Fatalf("errors %v, warnings %v; want none", got.errors, got.warnings)
 	}
 }

@@ -33,6 +33,10 @@ type movePanel struct {
 	diskSize     int64
 	diskType     string
 	noCloudInit  bool
+	// hotplug, when set, is what the panel reports of the VM's increase of cpu and ram while it
+	// runs: an older panel reports nothing (nil). A resize of a running VM is refused (627) as the
+	// real panel does, unless it is an increase within the limits of a VM that has it enabled.
+	hotplug *panelHotplug
 
 	// dryRuns and moves are replies the panel gives to the next checks and moves, in order; when
 	// they run out it answers as the real one would.
@@ -57,6 +61,40 @@ type movePanel struct {
 	// out; the move is carried out and answered after it returns. A test makes the reply lost by
 	// having it wait until the client has given up.
 	onMove func(r *http.Request)
+}
+
+// panelHotplug is what the panel reports of the increase of cpu and ram of a running VM.
+type panelHotplug struct {
+	enabled            bool
+	cpuLimit, ramLimit int64
+}
+
+// allows says whether the panel carries out a resize of a running VM to cpu and ram.
+func (m *movePanel) allows(cpu, ram int64) bool {
+	h := m.hotplug
+	return h != nil && h.enabled && cpu >= m.cpu && ram >= m.ram && cpu <= h.cpuLimit && ram <= h.ramLimit
+}
+
+// The limits of the increase without a reboot in the general "Given" of the criteria of task 34945:
+// 16 cores and 47 GB.
+const (
+	hotplugCPULimit = 16
+	hotplugRAMLimit = 47
+)
+
+// setHotplug makes the panel report the increase of cpu and ram while the VM runs, enabled or not,
+// with the limits hotplugCPULimit and hotplugRAMLimit.
+func (m *movePanel) setHotplug(enabled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hotplug = &panelHotplug{enabled: enabled, cpuLimit: hotplugCPULimit, ramLimit: hotplugRAMLimit}
+}
+
+// setResources sets the cpu and ram the VM has now.
+func (m *movePanel) setResources(cpu, ram int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cpu, m.ram = cpu, ram
 }
 
 // moveReply is a scripted answer to a check or a move of the network.
@@ -113,6 +151,10 @@ func (m *movePanel) fill(body map[string]any) {
 	body["diskSize"], body["diskType"] = m.diskSize, m.diskType
 	body["localNetworkId"], body["privateIp"] = network, m.privateIP
 	body["imageId"], body["imageName"], body["imageSlug"] = 3, "Ubuntu 24.04", "ubuntu-24.04"
+	if m.hotplug != nil {
+		body["hotplugEnabled"] = m.hotplug.enabled
+		body["hotplugCpuLimit"], body["hotplugRamLimit"] = m.hotplug.cpuLimit, m.hotplug.ramLimit
+	}
 }
 
 // serve answers what the vmPanel does not know; it runs with the panel's lock held.
@@ -154,6 +196,11 @@ func (m *movePanel) serve(w http.ResponseWriter, r *http.Request) bool {
 	case "resources":
 		cpu, _ := body["cpuCores"].(float64)
 		ram, _ := body["ram"].(float64)
+		// The real panel changes a running VM only within what it can increase without a reboot.
+		if m.status != "STOPPED" && !m.allows(int64(cpu), int64(ram)) {
+			m.failWith(w, answer{http.StatusBadRequest, 627})
+			return true
+		}
 		m.cpu, m.ram = int64(cpu), int64(ram)
 	case "disk":
 		m.diskBodies = append(m.diskBodies, body)
