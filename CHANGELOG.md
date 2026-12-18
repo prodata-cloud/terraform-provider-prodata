@@ -4,6 +4,12 @@ All notable changes to this provider are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `prodata_vm`: a change of `cpu_cores` and `ram` no longer stops a running VM that has CPU and RAM increase without reboot enabled (in the panel or through the API), when the values only grow, up to the VM's limits that the panel reports, and nothing else in the same apply needs a stop (`disk_size`, `disk_type`, `dns`, `local_network_id`). Otherwise the VM is stopped and started once, as before, and `terraform plan` now warns about it. If the panel refuses such an increase, `apply` fails with the panel's error and the VM is not stopped. Older panels, which do not report the function, are handled as before. Earlier versions of the provider keep stopping the VM for any change of `cpu_cores` and `ram`: upgrade the provider to avoid the reboot.
+
 ## [0.32.0] - 2026-12-09
 
 New resources and load balancer settings. Everything works against the current production panel too; settings a panel does not support yet are refused or reported with an explanation.

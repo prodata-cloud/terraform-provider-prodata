@@ -751,6 +751,13 @@ type Vm struct {
 	ImageName      string `json:"imageName"`
 	ImageSlug      string `json:"imageSlug"`
 	Description    string `json:"description"`
+
+	// HotplugEnabled says whether cpu and ram of the VM can be increased while it runs, up to
+	// HotplugCpuLimit cores and HotplugRamLimit GB. All three are nil from a panel that does not
+	// report them (an older version): the VM is then changed the old way, stopped and started.
+	HotplugEnabled  *bool  `json:"hotplugEnabled,omitempty"`
+	HotplugCpuLimit *int64 `json:"hotplugCpuLimit,omitempty"`
+	HotplugRamLimit *int64 `json:"hotplugRamLimit,omitempty"`
 }
 
 // CreateVmRequest represents the request to create a VM.

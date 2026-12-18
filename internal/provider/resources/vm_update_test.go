@@ -1278,3 +1278,267 @@ func TestWantsMove(t *testing.T) {
 		})
 	}
 }
+
+// newHotplugHarness is the general "Given" of the criteria of the provider in task 34945: the VM has
+// the increase of cpu and ram without a reboot enabled, it has 2 cores and 4 GB and can grow to 16
+// cores and 47 GB. The plan is made by a provider that has a client, as under Terraform, so that
+// ModifyPlan reads the VM the way it does for a user.
+func newHotplugHarness(t *testing.T, status string) *updateHarness {
+	t.Helper()
+	h := newUpdateHarness(t, status)
+	h.panel.setHotplug(true)
+	h.planner = newVMPlannerWith(t, h.resource.client)
+	return h
+}
+
+// wantResources fails the test unless the panel has the VM with cpu cores and ram GB.
+func (h *updateHarness) wantResources(cpu, ram int64) {
+	h.t.Helper()
+	_, _, _, gotCPU, gotRAM, _ := h.panel.vm()
+	if gotCPU != cpu || gotRAM != ram {
+		h.t.Errorf("the panel has the VM with %d cores and %d GB, want %d and %d", gotCPU, gotRAM, cpu, ram)
+	}
+}
+
+// AC-98: a running VM with the function grows within its limits without a stop and a start, and the
+// next plan shows no change.
+func TestVmUpdate_AC98_RunningVMWithHotplugGrowsWithoutAStop(t *testing.T) {
+	h := newHotplugHarness(t, "RUNNING")
+	config := vmConfig().with("cpu_cores", vmNum(4)).with("ram", vmNum(8))
+
+	res := h.apply(vmState(), config)
+
+	res.wantOK(t)
+	h.wantPanelCalls("resources")
+	if got := h.panel.statusWhen("resources"); got != "RUNNING" {
+		t.Errorf("the VM was %s when it was resized, want RUNNING", got)
+	}
+	h.wantStatus("RUNNING")
+	h.wantResources(4, 8)
+	if res.state.CPUCores.ValueInt64() != 4 || res.state.RAM.ValueInt64() != 8 || res.state.Status.ValueString() != "RUNNING" {
+		t.Errorf("state has %d cores, %d GB, %s; want 4, 8, RUNNING",
+			res.state.CPUCores.ValueInt64(), res.state.RAM.ValueInt64(), res.state.Status.ValueString())
+	}
+
+	after := vmState().with("cpu_cores", vmNum(4)).with("ram", vmNum(8))
+	next := h.planner.plan(after, config)
+	if len(next.errors) > 0 || len(next.warnings) > 0 || len(next.requiresReplace) > 0 {
+		t.Fatalf("the next plan: errors %v, warnings %v, replace %v", next.errors, next.warnings, next.requiresReplace)
+	}
+	for name, prior := range after {
+		if planned := next.planned[name]; !planned.Equal(prior) {
+			t.Errorf("the next plan changes %s: %v -> %v", name, prior, planned)
+		}
+	}
+}
+
+// AC-99: a rename in the same apply does not need a stop either.
+func TestVmUpdate_AC99_RenameAndGrowWithoutAStop(t *testing.T) {
+	h := newHotplugHarness(t, "RUNNING")
+
+	res := h.apply(vmState(), vmConfig().with("cpu_cores", vmNum(4)).with("name", vmStr("web-2")))
+
+	res.wantOK(t)
+	h.wantPanelCalls("rename", "resources")
+	h.wantStatus("RUNNING")
+	h.wantResources(4, 4)
+	if res.state.Name.ValueString() != "web-2" || res.state.CPUCores.ValueInt64() != 4 {
+		t.Errorf("state has name %q and %d cores, want web-2 and 4", res.state.Name.ValueString(), res.state.CPUCores.ValueInt64())
+	}
+}
+
+// AC-100: a change that needs the VM stopped in the same apply makes it one stop and one start for
+// all of it.
+func TestVmUpdate_AC100_AnotherChangeThatStopsTheVMStopsItOnce(t *testing.T) {
+	t.Run("disk_size", func(t *testing.T) {
+		h := newHotplugHarness(t, "RUNNING")
+
+		res := h.apply(vmState(), vmConfig().with("cpu_cores", vmNum(4)).with("disk_size", vmNum(40)))
+
+		res.wantOK(t)
+		h.wantPanelCalls("stop", "resources", "disk", "start")
+		h.wantStatus("RUNNING")
+		h.wantResources(4, 4)
+		if _, _, _, _, _, disk := h.panel.vm(); disk != 40 {
+			t.Errorf("the disk is %d GB, want 40", disk)
+		}
+	})
+	t.Run("dns", func(t *testing.T) {
+		h := newHotplugHarness(t, "RUNNING")
+		events := installDNSPanel(h.panel, "192.0.2.53", false)
+
+		res := h.apply(vmState().with("dns", vmStr("192.0.2.53")),
+			vmConfig().with("cpu_cores", vmNum(4)).with("dns", vmStr("192.0.2.54")))
+
+		res.wantOK(t)
+		h.wantPanelCalls("stop", "resources", "start")
+		if !reflect.DeepEqual(*events, []string{"check", "write:STOPPED"}) {
+			t.Errorf("DNS events %v", *events)
+		}
+		h.wantStatus("RUNNING")
+		h.wantResources(4, 4)
+	})
+	t.Run("local_network_id", func(t *testing.T) {
+		h := newHotplugHarness(t, "RUNNING")
+
+		res := h.apply(vmState(), moveConfig().with("cpu_cores", vmNum(4)))
+
+		res.wantOK(t)
+		h.wantPanelCalls("check", "stop", "resources", "move", "start")
+		h.wantStatus("RUNNING")
+		h.wantResources(4, 4)
+		h.wantInNetwork(vmNetNew, vmNetNewIP)
+	})
+}
+
+// AC-101: a decrease is not done on the fly: one stop and one start.
+func TestVmUpdate_AC101_ADecreaseStopsTheVMOnce(t *testing.T) {
+	cases := []struct {
+		name     string
+		cpu, ram int64
+	}{
+		{"cpu_cores=2", 2, 4},
+		{"cpu_cores=8 and ram=2", 8, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHotplugHarness(t, "RUNNING")
+			h.panel.setResources(4, 4)
+
+			res := h.apply(vmState().with("cpu_cores", vmNum(4)),
+				vmConfig().with("cpu_cores", vmNum(tc.cpu)).with("ram", vmNum(tc.ram)))
+
+			res.wantOK(t)
+			h.wantPanelCalls("stop", "resources", "start")
+			h.wantStatus("RUNNING")
+			h.wantResources(tc.cpu, tc.ram)
+		})
+	}
+}
+
+// AC-102: a VM without the function, and a panel that says nothing of it, are changed as before.
+func TestVmUpdate_AC102_WithoutTheFunctionTheVMIsStoppedOnce(t *testing.T) {
+	cases := []struct {
+		name  string
+		given func(*movePanel)
+	}{
+		{"function not enabled", func(m *movePanel) { m.setHotplug(false) }},
+		{"older panel", func(m *movePanel) { m.hotplug = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHotplugHarness(t, "RUNNING")
+			tc.given(h.panel)
+
+			res := h.apply(vmState(), vmConfig().with("cpu_cores", vmNum(4)))
+
+			res.wantOK(t)
+			h.wantPanelCalls("stop", "resources", "start")
+			h.wantStatus("RUNNING")
+			h.wantResources(4, 4)
+		})
+	}
+}
+
+// AC-103: a stopped VM is changed and stays stopped.
+func TestVmUpdate_AC103_AStoppedVMIsResizedAndStaysStopped(t *testing.T) {
+	h := newHotplugHarness(t, "STOPPED")
+
+	res := h.apply(stateIn("STOPPED"), vmConfig().with("cpu_cores", vmNum(4)))
+
+	res.wantOK(t)
+	h.wantPanelCalls("resources")
+	h.wantStatus("STOPPED")
+	h.wantResources(4, 4)
+	if got := res.state.Status.ValueString(); got != "STOPPED" {
+		t.Errorf("status in the state = %q, want STOPPED", got)
+	}
+}
+
+// AC-106: when the panel refuses an increase that needed no stop, apply fails with the panel's text
+// and the VM is not stopped; the change stays in the next plan.
+func TestVmUpdate_AC106_ARefusedIncreaseFailsWithoutAStop(t *testing.T) {
+	h := newHotplugHarness(t, "RUNNING")
+	h.panel.failCall("resources", answer{http.StatusBadRequest, 627})
+	config := vmConfig().with("cpu_cores", vmNum(4))
+
+	res := h.apply(vmState(), config)
+
+	res.wantFailed(t, "627", "refused")
+	h.wantPanelCalls("resources")
+	h.wantStatus("RUNNING")
+	h.wantResources(2, 4)
+
+	next := h.planner.plan(vmState(), config)
+	if len(next.errors) > 0 {
+		t.Fatalf("the next plan failed: %v", next.errors)
+	}
+	if want := vmNum(4); !next.planned["cpu_cores"].Equal(want) {
+		t.Errorf("the next plan has cpu_cores %v, want the change to 4", next.planned["cpu_cores"])
+	}
+}
+
+// resizeWithoutStop at the limits and with each reason that rules it out.
+func TestResizeWithoutStop_Rule(t *testing.T) {
+	yes, no, lim16, lim47 := true, false, int64(16), int64(47)
+	running := func() *client.Vm {
+		return &client.Vm{Status: "RUNNING", CPUCores: 2, RAM: 4, HotplugEnabled: &yes, HotplugCpuLimit: &lim16, HotplugRamLimit: &lim47}
+	}
+	model := func(cpu, ram int64) *VmResourceModel {
+		return &VmResourceModel{
+			CPUCores: types.Int64Value(cpu), RAM: types.Int64Value(ram),
+			DiskSize: types.Int64Value(20), DiskType: types.StringValue("SSD"),
+			LocalNetworkID: types.Int64Value(vmNetOld), PrivateIP: types.StringValue("192.168.0.5"),
+			DNS: types.StringNull(),
+		}
+	}
+	cases := []struct {
+		name string
+		vm   func(*client.Vm)
+		plan func(*VmResourceModel)
+		want bool
+	}{
+		{"up to both limits", nil, func(p *VmResourceModel) { p.CPUCores, p.RAM = types.Int64Value(16), types.Int64Value(47) }, true},
+		{"ram only", nil, func(p *VmResourceModel) { p.RAM = types.Int64Value(8) }, true},
+		{"cpu above the limit", nil, func(p *VmResourceModel) { p.CPUCores = types.Int64Value(17) }, false},
+		{"ram above the limit", nil, func(p *VmResourceModel) { p.RAM = types.Int64Value(48) }, false},
+		{"ram decreases", nil, func(p *VmResourceModel) { p.CPUCores, p.RAM = types.Int64Value(4), types.Int64Value(2) }, false},
+		{"cpu unknown", nil, func(p *VmResourceModel) { p.CPUCores = types.Int64Unknown() }, false},
+		{"disk type changes", nil, func(p *VmResourceModel) { p.CPUCores, p.DiskType = types.Int64Value(4), types.StringValue("NVME") }, false},
+		{"dns unknown", nil, func(p *VmResourceModel) { p.CPUCores, p.DNS = types.Int64Value(4), types.StringUnknown() }, false},
+		{"network unknown", nil, func(p *VmResourceModel) { p.CPUCores, p.LocalNetworkID = types.Int64Value(4), types.Int64Unknown() }, false},
+		{"VM stopping", func(v *client.Vm) { v.Status = "STOPPING" }, func(p *VmResourceModel) { p.CPUCores = types.Int64Value(4) }, false},
+		{"function off", func(v *client.Vm) { v.HotplugEnabled = &no }, func(p *VmResourceModel) { p.CPUCores = types.Int64Value(4) }, false},
+		{"no ram limit reported", func(v *client.Vm) { v.HotplugRamLimit = nil }, func(p *VmResourceModel) { p.CPUCores = types.Int64Value(4) }, false},
+		{"panel has more than the state", func(v *client.Vm) { v.CPUCores = 6 }, func(p *VmResourceModel) { p.CPUCores = types.Int64Value(4) }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := running()
+			if tc.vm != nil {
+				tc.vm(vm)
+			}
+			plan := model(2, 4)
+			tc.plan(plan)
+			got, why := resizeWithoutStop(vm, model(2, 4), plan)
+			if got != tc.want {
+				t.Errorf("resizeWithoutStop = %v (%s), want %v", got, why, tc.want)
+			}
+			if !got && why == "" {
+				t.Error("no reason given for a stop")
+			}
+		})
+	}
+}
+
+// Update that cannot read the VM before a change of cpu and ram does not stop it.
+func TestVmUpdate_ResizeWhenTheVMCannotBeReadDoesNotStopIt(t *testing.T) {
+	h := newHotplugHarness(t, "RUNNING")
+	h.panel.failReadsLike(true)
+
+	res := h.update(vmState(), vmState().with("cpu_cores", vmNum(4)).with("status", vmUnkS))
+
+	res.wantFailed(t, "read VM")
+	h.wantPanelCalls()
+	h.wantStatus("RUNNING")
+}

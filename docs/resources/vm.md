@@ -9,7 +9,9 @@ description: |-
 
 Manages a ProData virtual machine.
 
-~> **Note:** Most attributes require resource replacement when changed (destroy and recreate). The `name`, `cpu_cores`, `ram`, `disk_size`, `disk_type`, and `dns` attributes can be updated in-place — changing them forces a VM reboot but not a full replacement. So does `local_network_id`: the VM is moved to another network without being recreated, which stops and starts it — see [Moving a VM to another network](#moving-a-vm-to-another-network).
+~> **Note:** Most attributes require resource replacement when changed (destroy and recreate). The `name`, `cpu_cores`, `ram`, `disk_size`, `disk_type`, and `dns` attributes can be updated in-place — changing them (except `name`) stops and starts a running VM but does not replace it. So does `local_network_id`: the VM is moved to another network without being recreated, which stops and starts it — see [Moving a VM to another network](#moving-a-vm-to-another-network).
+
+~> **Note:** `cpu_cores` and `ram` of a running VM with CPU and RAM increase without reboot enabled (in the panel or through the API) are increased without a reboot when they only grow, up to the VM's limits, and nothing else in the same apply needs a stop (`disk_size`, `disk_type`, `dns`, `local_network_id`). In every other case — a decrease, a value above the limits, a VM without the function, a panel that does not report it, or another change that needs a stop in the same apply — a running VM is stopped and started once for all changes, and `terraform plan` warns about it beforehand. If the panel refuses an increase that was to be made without a reboot, `apply` fails with the panel's error and the VM is not stopped. A stopped VM is changed and stays stopped. Earlier versions of the provider stop a running VM for any change of `cpu_cores` and `ram`, whatever the panel supports.
 
 ~> **Note:** The platform applies the network configuration of a public IP only when the VM starts, so a public IP attached to a running VM (via `prodata_public_ip_attachment`) becomes active only after the VM has been stopped and started again. Set `reboot_after_attach = true` on the attachment to have the provider do that during `apply`.
 
@@ -180,8 +182,8 @@ Things to know:
 
 - `name` (String) The name of the virtual machine. Must be 3-63 characters, contain at least one letter, only letters, numbers, and hyphens. Can be updated in-place.
 - `image_id` (Number) The ID of the image to use for the virtual machine. Changing this forces a new resource.
-- `cpu_cores` (Number) The number of CPU cores for the virtual machine. Minimum 1. Changing this forces a VM reboot.
-- `ram` (Number) The amount of RAM in GB for the virtual machine. Minimum 1. Changing this forces a VM reboot.
+- `cpu_cores` (Number) The number of CPU cores for the virtual machine. Minimum 1. An increase of a running VM with CPU and RAM increase without reboot enabled, up to its CPU limit, is applied without a reboot when nothing else in the same apply needs a stop (`disk_size`, `disk_type`, `dns`, `local_network_id`); otherwise a running VM is stopped and started, and `terraform plan` warns about it. A stopped VM is changed and stays stopped.
+- `ram` (Number) The amount of RAM in GB for the virtual machine. Minimum 1. Like `cpu_cores`: an increase up to the VM's RAM limit is applied without a reboot under the same conditions; otherwise a running VM is stopped and started, and `terraform plan` warns about it.
 - `disk_size` (Number) The size of the disk in GB. Minimum 10. Can only be increased. Changing this forces a VM reboot.
 - `disk_type` (String) The type of disk (HDD, SSD, or NVME). Can only be upgraded (e.g. HDD → SSD). Changing this forces a VM reboot.
 - `local_network_id` (Number) The ID of the local network of the VM's main network interface. Changing it moves the interface to another network in place: the VM is not recreated, a running VM is stopped (powered off) and started again, and the VM gets a new address (see `private_ip`). See [Moving a VM to another network](#moving-a-vm-to-another-network).
@@ -203,7 +205,7 @@ Things to know:
 
 - `id` (Number) The unique identifier of the virtual machine.
 - `guid` (String) The VM's globally-unique identifier assigned by the panel. Use this to reference the VM as a load balancer backend (`prodata_lb.backend_group.vm_ids`).
-- `status` (String) The current status of the virtual machine (CREATING, RUNNING, STOPPED, etc.). A plan that stops and starts the VM (a change of `cpu_cores`, `ram`, `disk_size`, `disk_type`, `dns` or `local_network_id`) shows it as `known after apply`.
+- `status` (String) The current status of the virtual machine (CREATING, RUNNING, STOPPED, etc.). A plan that may stop and start the VM (a change of `cpu_cores`, `ram`, `disk_size`, `disk_type`, `dns` or `local_network_id`) shows it as `known after apply`, including an increase of `cpu_cores` and `ram` that is to be made without a reboot: `apply` decides on the VM as it is then.
 - `public_ip` (String) The public IP address assigned to the virtual machine (if any).
 - `image_name` (String) The name of the OS image (e.g. `Ubuntu 22.04`). Populated from the API.
 - `image_slug` (String) The slug of the OS template (e.g. `ubuntu-22.04`). Null for custom images and for VMs created before this feature.

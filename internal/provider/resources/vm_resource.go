@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -168,14 +169,14 @@ func (r *VmResource) Schema(ctx context.Context, req resource.SchemaRequest, res
 				},
 			},
 			"cpu_cores": schema.Int64Attribute{
-				MarkdownDescription: "The number of CPU cores for the virtual machine. Minimum 1. Changing this forces a VM reboot.",
+				MarkdownDescription: "The number of CPU cores for the virtual machine. Minimum 1. An increase of a running VM with CPU and RAM increase without reboot enabled, up to its CPU limit, is applied without a reboot when nothing else in the same apply needs a stop (`disk_size`, `disk_type`, `dns`, `local_network_id`); otherwise a running VM is stopped and started, and `terraform plan` warns about it. A stopped VM is changed and stays stopped.",
 				Required:            true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
 				},
 			},
 			"ram": schema.Int64Attribute{
-				MarkdownDescription: "The amount of RAM in GB for the virtual machine. Minimum 1. Changing this forces a VM reboot.",
+				MarkdownDescription: "The amount of RAM in GB for the virtual machine. Minimum 1. Like `cpu_cores`: an increase up to the VM's RAM limit is applied without a reboot under the same conditions; otherwise a running VM is stopped and started, and `terraform plan` warns about it.",
 				Required:            true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
@@ -401,17 +402,101 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 			"If the VM is running, the provider stops it and starts it again after changing DNS. The stop may be an immediate power-off; the guest may require its own DNS configuration. Depending on the image and cloud-init configuration, the changed data may be treated as a new instance, regenerating SSH host keys and rerunning once-per-instance scripts.")
 	}
 
+	// A change of cpu_cores or ram stops a running VM unless the panel can increase it on the fly
+	// (resizeWithoutStop, which apply decides by too): the VM is read to know which, and the user is
+	// warned before apply when it is stopped. A VM that cannot be read is planned as before, without
+	// the warning.
+	if resized(&stateData, &planData) {
+		if vm, err := r.readForPlan(ctx, &stateData); err == nil {
+			if onTheFly, why := resizeWithoutStop(vm, &stateData, &planData); !onTheFly && vm.Status == "RUNNING" {
+				resp.Diagnostics.AddWarning(resizeStopSummary,
+					fmt.Sprintf("The VM is running, and %s. The provider stops the VM, applies all changes and starts it again. "+
+						"A running VM with CPU and RAM increase without reboot enabled is changed without a stop when cpu_cores and ram "+
+						"only grow, within its limits, and nothing else in the same apply needs a stop (disk_size, disk_type, dns, local_network_id).", why))
+			}
+		}
+	}
+
 	// Whatever stops and starts the VM leaves its status for apply to say: the plan is made from a
 	// state that may be behind the VM, and a start that fails would otherwise contradict a status
-	// the plan promised.
+	// the plan promised. A change of cpu_cores or ram that is to be made on the fly is no
+	// exception: apply decides again on the VM as it is then, which may have been stopped or
+	// started since the plan, and a VM that is stopped stays stopped.
 	if move.moves() ||
 		managedDNSChanged(stateData.DNS, planData.DNS) ||
-		!stateData.CPUCores.Equal(planData.CPUCores) ||
-		!stateData.RAM.Equal(planData.RAM) ||
+		resized(&stateData, &planData) ||
 		!stateData.DiskSize.Equal(planData.DiskSize) ||
 		!stateData.DiskType.Equal(planData.DiskType) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("status"), types.StringUnknown())...)
 	}
+}
+
+// resizeStopSummary is the headline of the plan's warning that a change of cpu_cores or ram stops
+// and starts the running VM.
+const resizeStopSummary = "Changing cpu_cores or ram stops and starts the running virtual machine"
+
+// readForPlan reads the VM of the state for ModifyPlan. A provider that is not configured yet has no
+// client: that is an error like any other failed read.
+func (r *VmResource) readForPlan(ctx context.Context, state *VmResourceModel) (*client.Vm, error) {
+	if r.client == nil {
+		return nil, errors.New("the provider is not configured")
+	}
+	if state.ID.IsNull() || state.ID.IsUnknown() {
+		return nil, errors.New("the VM has no id")
+	}
+	return r.client.GetVmStatus(ctx, state.ID.ValueInt64(), vmRequestOpts(state))
+}
+
+// vmRequestOpts are the region and project of the VM of the state.
+func vmRequestOpts(state *VmResourceModel) *client.RequestOpts {
+	opts := &client.RequestOpts{}
+	if !state.Region.IsNull() && !state.Region.IsUnknown() {
+		opts.Region = state.Region.ValueString()
+	}
+	if !state.ProjectTag.IsNull() && !state.ProjectTag.IsUnknown() {
+		opts.ProjectTag = state.ProjectTag.ValueString()
+	}
+	return opts
+}
+
+// resized reports whether the plan changes cpu_cores or ram.
+func resized(state, plan *VmResourceModel) bool {
+	return !state.CPUCores.Equal(plan.CPUCores) || !state.RAM.Equal(plan.RAM)
+}
+
+// resizeWithoutStop is the one rule, for ModifyPlan and Update alike, of whether a change of cpu_cores
+// and ram is made to the VM as the panel reports it (vm) without stopping it: the VM is RUNNING, has
+// the increase without a reboot enabled and both limits reported (an older panel reports none), the
+// new values are known, not below the VM's and not above the limits, and nothing else in the same
+// apply needs the VM stopped (disk_size, disk_type, dns, the network). When it is not, why says what
+// stands in the way, for the plan's warning.
+func resizeWithoutStop(vm *client.Vm, state, plan *VmResourceModel) (onTheFly bool, why string) {
+	switch {
+	case !resized(state, plan):
+		return false, "neither cpu_cores nor ram changes"
+	case plan.CPUCores.IsUnknown() || plan.RAM.IsUnknown():
+		return false, "the new cpu_cores or ram is known only after other resources are applied"
+	case !state.DiskSize.Equal(plan.DiskSize) || !state.DiskType.Equal(plan.DiskType):
+		return false, "the disk changes in the same apply"
+	case plan.DNS.IsUnknown() || managedDNSChanged(state.DNS, plan.DNS):
+		return false, "dns changes in the same apply"
+	case networkChangeOf(state.LocalNetworkID, plan.LocalNetworkID).moves() || wantsMove(state, plan):
+		return false, "local_network_id changes in the same apply"
+	case vm.Status != "RUNNING":
+		return false, fmt.Sprintf("the VM is %s", vm.Status)
+	case vm.HotplugEnabled == nil || vm.HotplugCpuLimit == nil || vm.HotplugRamLimit == nil:
+		return false, "the panel does not report CPU and RAM increase without reboot for it"
+	case !*vm.HotplugEnabled:
+		return false, "CPU and RAM increase without reboot is not enabled for it"
+	}
+	cpu, ram := plan.CPUCores.ValueInt64(), plan.RAM.ValueInt64()
+	switch {
+	case cpu < vm.CPUCores || ram < vm.RAM:
+		return false, fmt.Sprintf("only an increase is made without reboot (it has %d cores and %d GB)", vm.CPUCores, vm.RAM)
+	case cpu > *vm.HotplugCpuLimit || ram > *vm.HotplugRamLimit:
+		return false, fmt.Sprintf("it can grow without reboot only up to %d cores and %d GB", *vm.HotplugCpuLimit, *vm.HotplugRamLimit)
+	}
+	return true, ""
 }
 
 func (r *VmResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -1155,8 +1240,29 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, restartPending *bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
+	// A change of cpu and ram alone is made to a running VM without a stop when the panel can (the
+	// rule of the plan, decided again on the VM as it is now). A refusal of the panel then ends the
+	// apply: the VM is not stopped for a change the plan did not say would stop it.
+	// GetVmStatus (not GetVm) so an ERROR-status VM is still readable here and treated as
+	// not-running, rather than failing the read on a VM the plain endpoint omits. The one read serves
+	// both the decision and the stop.
+	vm, err := r.client.GetVmStatus(ctx, vmID, opts)
+	if err != nil {
+		diags.AddError("Unable to Stop VM for update", fmt.Sprintf("read VM: %s", err))
+		return diags
+	}
+	if onlyResize(state, plan) {
+		if onTheFly, _ := resizeWithoutStop(vm, state, plan); onTheFly {
+			if err := r.updateResources(ctx, vmID, state, plan, opts); err != nil {
+				diags.AddError("Unable to Update VM Resources",
+					fmt.Sprintf("%s. The VM was not stopped.", err))
+			}
+			return diags
+		}
+	}
+
 	// Stop once before all updates
-	needsRestart, err := r.stopIfRunning(ctx, vmID, opts)
+	needsRestart, err := r.stopIfRunning(ctx, vmID, vm, opts)
 	if err != nil {
 		diags.AddError("Unable to Stop VM for update", err.Error())
 		return diags
@@ -1221,11 +1327,19 @@ func (r *VmResource) updateStopped(ctx context.Context, vmID int64, state, plan 
 	return nil
 }
 
+// onlyResize reports whether cpu_cores or ram is all that changes of what updateWithoutMove does.
+func onlyResize(state, plan *VmResourceModel) bool {
+	return resized(state, plan) &&
+		state.DiskSize.Equal(plan.DiskSize) && state.DiskType.Equal(plan.DiskType) &&
+		!managedDNSChanged(state.DNS, plan.DNS)
+}
+
 func managedDNSChanged(state, plan types.String) bool {
 	return !plan.IsNull() && !plan.IsUnknown() && !state.Equal(plan)
 }
 
-// updateResources applies the new cpu and ram to a stopped VM.
+// updateResources applies the new cpu and ram to a VM that is stopped, or that the panel can increase
+// while it runs (resizeWithoutStop).
 func (r *VmResource) updateResources(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts) error {
 	tflog.Info(ctx, "Updating VM resources", map[string]any{
 		"id":      vmID,
@@ -1352,19 +1466,13 @@ func (r *VmResource) Delete(ctx context.Context, req resource.DeleteRequest, res
 	tflog.Debug(ctx, "Virtual machine no longer visible in panel", map[string]any{"id": vmID})
 }
 
-// stopIfRunning stops the VM if it is RUNNING and waits for STOPPED state.
+// stopIfRunning stops the VM, as it was just read (vm), if it is RUNNING and waits for STOPPED state.
 // Returns true if the VM was stopped (and should be restarted after the operation). When the update
 // goes no further and the VM is off or on its way to it because of this stop, as it may be after a
 // stop whose answer says nothing final, after a wait that fails and after ctx ends, nothing else was
 // done to the VM: it is started again, and the error says what became of it. A stop that the panel
 // refuses for good leaves the VM as it was, and the error is the refusal.
-func (r *VmResource) stopIfRunning(ctx context.Context, vmID int64, opts *client.RequestOpts) (bool, error) {
-	// GetVmStatus (not GetVm) so an ERROR-status VM is still readable here and treated
-	// as not-running, rather than failing the read on a VM the plain endpoint omits.
-	vm, err := r.client.GetVmStatus(ctx, vmID, opts)
-	if err != nil {
-		return false, fmt.Errorf("read VM: %w", err)
-	}
+func (r *VmResource) stopIfRunning(ctx context.Context, vmID int64, vm *client.Vm, opts *client.RequestOpts) (bool, error) {
 	if vm.Status != "RUNNING" {
 		return false, nil
 	}
