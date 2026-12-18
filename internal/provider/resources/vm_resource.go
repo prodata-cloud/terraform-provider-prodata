@@ -169,14 +169,14 @@ func (r *VmResource) Schema(ctx context.Context, req resource.SchemaRequest, res
 				},
 			},
 			"cpu_cores": schema.Int64Attribute{
-				MarkdownDescription: "The number of CPU cores for the virtual machine. Minimum 1. Changing this forces a VM reboot.",
+				MarkdownDescription: "The number of CPU cores for the virtual machine. Minimum 1. An increase of a running VM with CPU and RAM increase without reboot enabled, up to its CPU limit, is applied without a reboot when nothing else in the same apply needs a stop (`disk_size`, `disk_type`, `dns`, `local_network_id`); otherwise a running VM is stopped and started, and `terraform plan` warns about it. A stopped VM is changed and stays stopped.",
 				Required:            true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
 				},
 			},
 			"ram": schema.Int64Attribute{
-				MarkdownDescription: "The amount of RAM in GB for the virtual machine. Minimum 1. Changing this forces a VM reboot.",
+				MarkdownDescription: "The amount of RAM in GB for the virtual machine. Minimum 1. Like `cpu_cores`: an increase up to the VM's RAM limit is applied without a reboot under the same conditions; otherwise a running VM is stopped and started, and `terraform plan` warns about it.",
 				Required:            true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
