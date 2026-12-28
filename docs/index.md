@@ -85,7 +85,9 @@ controls** (for example an encrypted object-storage backend), restrict who can r
 avoid committing `terraform.tfstate` to source control. Of the attributes the API never reads
 back (`prodata_vm` `password`, `ssh_public_key` and `user_data`), only `user_data` is truly
 write-only — it is never stored in state (Terraform 1.11 or later); `password` and
-`ssh_public_key` are kept in state exactly as you configured them.
+`ssh_public_key` are kept in state in plain text, as you configured them. A change of either of the
+two is made on the existing VM, see
+[Changing the password or SSH key](resources/vm.md#changing-the-password-or-ssh-key).
 
 ### Keeping Kubernetes credentials out of state
 

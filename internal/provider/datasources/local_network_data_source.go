@@ -3,8 +3,10 @@ package datasources
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"terraform-provider-prodata/internal/client"
+	"terraform-provider-prodata/internal/tfutil"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -34,6 +36,8 @@ type LocalNetworkDataSourceModel struct {
 	CIDR       types.String `tfsdk:"cidr"`
 	Gateway    types.String `tfsdk:"gateway"`
 	Linked     types.Bool   `tfsdk:"linked"`
+
+	OwnerProjectTag types.String `tfsdk:"owner_project_tag"`
 }
 
 func NewLocalNetworkDataSource() datasource.DataSource {
@@ -57,7 +61,8 @@ func (d *LocalNetworkDataSource) Schema(ctx context.Context, req datasource.Sche
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the local network. Matched exactly (case-sensitive) among the " +
-					"networks of the selected region and project. Conflicts with `id`. " +
+					"networks of the selected region and project and those other projects show to it; the " +
+					"project's own network is preferred to a shown one. Conflicts with `id`. " +
 					"If you look the network up by `id`, this is populated from the API.",
 				Optional: true,
 				Computed: true,
@@ -84,6 +89,11 @@ func (d *LocalNetworkDataSource) Schema(ctx context.Context, req datasource.Sche
 			"linked": schema.BoolAttribute{
 				MarkdownDescription: "Whether the local network is linked to an instance.",
 				Computed:            true,
+			},
+			"owner_project_tag": schema.StringAttribute{
+				MarkdownDescription: "The tag of the project the local network belongs to. It differs from the " +
+					"looked-up project for a network that another project shows to it. Null if the panel does not report it.",
+				Computed: true,
 			},
 		},
 	}
@@ -112,6 +122,26 @@ func matchLocalNetworksByName(networks []client.LocalNetwork, name string) []cli
 		}
 	}
 	return matches
+}
+
+// ownNetworks returns the networks that belong to the project of projectTag, not merely shown to it.
+func ownNetworks(networks []client.LocalNetwork, projectTag string) []client.LocalNetwork {
+	var own []client.LocalNetwork
+	for _, n := range networks {
+		if n.OwnedBy(projectTag) {
+			own = append(own, n)
+		}
+	}
+	return own
+}
+
+// sharedNetworksList names each network and its owner, to tell apart networks of one name.
+func sharedNetworksList(networks []client.LocalNetwork) string {
+	items := make([]string, len(networks))
+	for i, n := range networks {
+		items[i] = fmt.Sprintf("id %d of project %q", n.ID, n.ProjectTag)
+	}
+	return strings.Join(items, ", ")
 }
 
 func (d *LocalNetworkDataSource) Configure(ctx context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -187,18 +217,33 @@ func (d *LocalNetworkDataSource) Read(ctx context.Context, req datasource.ReadRe
 			return
 		}
 
+		projectTag := opts.ProjectTag
+		if projectTag == "" {
+			projectTag = d.client.ProjectTag
+		}
+
+		// The list holds the project's own networks and those shown to it: an own one wins.
 		matches := matchLocalNetworksByName(networks, name)
-		switch len(matches) {
-		case 0:
+		own := ownNetworks(matches, projectTag)
+		switch {
+		case len(matches) == 0:
 			resp.Diagnostics.AddError("Local Network Not Found",
 				fmt.Sprintf("No local network named %q was found in this region/project.", name))
 			return
-		case 1:
+		case len(own) == 1:
+			network = &own[0]
+		case len(matches) == 1:
 			network = &matches[0]
-		default:
+		case len(own) > 1:
 			resp.Diagnostics.AddError("Ambiguous Local Network Name",
 				fmt.Sprintf("%d local networks named %q exist in this region/project; look the network up by id instead.",
-					len(matches), name))
+					len(own), name))
+			return
+		default:
+			resp.Diagnostics.AddError("Ambiguous Local Network Name",
+				fmt.Sprintf("%d local networks named %q are shown to this project by other projects: %s. "+
+					"A shared network cannot be looked up by id: choose the element in the prodata_local_networks "+
+					"data source instead.", len(matches), name, sharedNetworksList(matches)))
 			return
 		}
 	}
@@ -208,6 +253,7 @@ func (d *LocalNetworkDataSource) Read(ctx context.Context, req datasource.ReadRe
 	data.CIDR = types.StringValue(network.CIDR)
 	data.Gateway = types.StringValue(network.Gateway)
 	data.Linked = types.BoolValue(network.Linked)
+	data.OwnerProjectTag = tfutil.StringOrNull(network.ProjectTag)
 
 	tflog.Debug(ctx, "Successfully read local network", map[string]any{
 		"id":   network.ID,

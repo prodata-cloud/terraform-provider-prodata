@@ -97,6 +97,7 @@ Things to know:
 ### Attribute Reference
 
 - `public_ip` (String) The public IP address string assigned to the VM.
+- `interface_id` (Number) The ID of the VM's public interface, which the address is attached to: the value for `interface_id` of `prodata_security_group_attachment`. Null when the panel does not return it.
 
 ### Timeouts
 

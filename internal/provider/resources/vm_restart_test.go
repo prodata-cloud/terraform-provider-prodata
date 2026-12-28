@@ -72,6 +72,11 @@ type vmPanel struct {
 	// runs with the panel's lock held. bodyExtra adds fields to the VM that the status reads report.
 	extra     func(w http.ResponseWriter, r *http.Request) bool
 	bodyExtra func(body map[string]any)
+
+	// localNetworks is what GET .../local-networks lists, none when it is nil. It runs with the
+	// panel's lock held. localNetworksFailure, when set, is what the call gets instead.
+	localNetworks        func() []map[string]any
+	localNetworksFailure *answer
 }
 
 // answer is a failure the panel answers with: an HTTP status and a panel error code. Code 0 is a
@@ -163,6 +168,17 @@ func (p *vmPanel) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodGet && r.URL.Path == vmPanelBase:
 		p.ok(w, p.vmBody())
+
+	case r.Method == http.MethodGet && r.URL.Path == vmPanelBase+"/local-networks":
+		if p.localNetworksFailure != nil {
+			p.failWith(w, *p.localNetworksFailure)
+			return
+		}
+		nics := []map[string]any{}
+		if p.localNetworks != nil {
+			nics = append(nics, p.localNetworks()...)
+		}
+		p.ok(w, nics)
 
 	case r.Method == http.MethodPost && r.URL.Path == vmPanelBase+"/stop":
 		if p.hold(r, "stop") {

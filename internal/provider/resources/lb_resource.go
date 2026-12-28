@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -72,6 +74,7 @@ type LbResourceModel struct {
 	ProxyProtocol         types.Bool  `tfsdk:"proxy_protocol"`
 	ReservedIPPoolID      types.Int64 `tfsdk:"reserved_ip_pool_id"`
 	KeepPublicIPOnDestroy types.Bool  `tfsdk:"keep_public_ip_on_destroy"`
+	BackendSelectorDrift  types.Bool  `tfsdk:"backend_selector_drift"`
 }
 
 type LbPortModel struct {
@@ -82,6 +85,7 @@ type LbPortModel struct {
 type LbBackendGroupModel struct {
 	VMIDs      types.Set   `tfsdk:"vm_ids"`
 	NodePoolID types.Int64 `tfsdk:"node_pool_id"`
+	ASGID      types.Int64 `tfsdk:"asg_id"`
 }
 
 // Default polling and timeout values. Polling is fixed 30s; create/update/delete
@@ -107,8 +111,8 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 		MarkdownDescription: "Manages a ProData load balancer (L4 TCP/UDP). " +
 			"Backed by two hidden nginx VMs provisioned in the target network. " +
 			"Backends receive traffic in round-robin order. " +
-			"Backend group may be either a set of VM guids (`vm_ids`) or a Kubernetes " +
-			"node pool id (`node_pool_id`) — switching between modes forces a new resource.",
+			"Backend group is a set of VM guids (`vm_ids`), an auto scaling group (`asg_id`) or a Kubernetes " +
+			"node pool id (`node_pool_id`) — switching to or from a node pool forces a new resource.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.Int64Attribute{
 				MarkdownDescription: "Load balancer ID, assigned by the panel.",
@@ -178,7 +182,8 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 				},
 			},
 			"network_id": schema.Int64Attribute{
-				MarkdownDescription: "Local network ID. For VM backends, every VM must belong to this network. " +
+				MarkdownDescription: "Local network ID. For VM backends, every VM must belong to this network, and " +
+					"an auto scaling group must run on it. " +
 					"For Kubernetes node pool backends, this must match the cluster's network. " +
 					"Changing this forces a new resource.",
 				Required: true,
@@ -190,7 +195,7 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 				},
 			},
 			"source": schema.StringAttribute{
-				MarkdownDescription: "Backend source as reported by the panel: `FRONTEND` (VM backends) " +
+				MarkdownDescription: "Backend source as reported by the panel: `FRONTEND` (VM or auto scaling group backends) " +
 					"or `CCM` (Kubernetes node pool backend). Computed.",
 				Computed: true,
 				PlanModifiers: []planmodifier.String{
@@ -253,8 +258,9 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 				},
 			},
 			"backend_group": schema.SingleNestedAttribute{
-				MarkdownDescription: "Exactly one of `vm_ids` or `node_pool_id` must be set. Switching between " +
-					"modes forces a new resource; same-mode content changes are applied in place.",
+				MarkdownDescription: "Exactly one of `vm_ids`, `asg_id` or `node_pool_id` must be set. Switching to or " +
+					"from `node_pool_id` forces a new resource; other changes, between `vm_ids` and `asg_id` too, are " +
+					"applied in place.",
 				Required: true,
 				Attributes: map[string]schema.Attribute{
 					"vm_ids": schema.SetAttribute{
@@ -265,6 +271,14 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 						Validators: []validator.Set{
 							setvalidator.SizeAtLeast(1),
 						},
+					},
+					"asg_id": schema.Int64Attribute{
+						MarkdownDescription: "Auto scaling group ID (prodata_auto_scaling_group). The group must run on the " +
+							"load balancer's network and in its project. The platform keeps the backends in step with the " +
+							"group's members. Changing it, or switching to or from vm_ids, is applied in place; the switch " +
+							"needs a panel that supports replacing the backends.",
+						Optional:   true,
+						Validators: []validator.Int64{int64validator.AtLeast(1)},
 					},
 					"node_pool_id": schema.Int64Attribute{
 						MarkdownDescription: "Kubernetes node pool ID. Whole-pool only (no partial backends). " +
@@ -278,7 +292,8 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 			},
 			"proxy_protocol": schema.BoolAttribute{
 				MarkdownDescription: "Send the PROXY protocol (v1) header to the backends, so they see the client's address. " +
-					"TCP load balancers with `backend_group.vm_ids` only; requires a panel that supports it. " +
+					"TCP load balancers with `backend_group.vm_ids` or `backend_group.asg_id` only; requires a panel that " +
+					"supports it. " +
 					"Omitted, the load balancer keeps what it has (off for a new one).",
 				Optional:      true,
 				Computed:      true,
@@ -286,7 +301,8 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 			},
 			"reserved_ip_pool_id": schema.Int64Attribute{
 				MarkdownDescription: "ID of a public IP kept from a deleted load balancer (`keep_public_ip_on_destroy`) to give this " +
-					"external load balancer instead of a new one. Load balancers with `backend_group.vm_ids` only. Changing it forces a new resource.",
+					"external load balancer instead of a new one. Load balancers with `backend_group.vm_ids` or " +
+					"`backend_group.asg_id` only. Changing it forces a new resource.",
 				Optional: true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
 					func(_ context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
@@ -300,12 +316,21 @@ func (r *LbResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp 
 			},
 			"keep_public_ip_on_destroy": schema.BoolAttribute{
 				MarkdownDescription: "Keep the public IP when the load balancer is destroyed, reserved for a later load balancer " +
-					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` only. Default `false`: the platform's " +
-					"default, which releases the IP unless it is reserved (an IP taken through `reserved_ip_pool_id` stays " +
-					"reserved, so a replacement can take it again).",
+					"(`reserved_ip_pool_id`). Load balancers with `backend_group.vm_ids` or `backend_group.asg_id` only. " +
+					"Default `false`: the platform's default, which releases the IP unless it is reserved (an IP taken " +
+					"through `reserved_ip_pool_id` stays reserved, so a replacement can take it again).",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
+			},
+			"backend_selector_drift": schema.BoolAttribute{
+				MarkdownDescription: "Whether the panel has backends on this load balancer that the configuration cannot " +
+					"describe: a second group, a node pool, or VMs next to a group. The next apply removes them, unless the panel " +
+					"cannot replace backends or lifecycle ignore_changes on backend_group leaves no single backend to send.",
+				Computed: true,
+				// Non-null only: a state written before this attribute existed has none, and a change
+				// planned from it must leave the value to apply (see ModifyPlan for the recorded settings).
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
 				Create: true,
@@ -331,7 +356,7 @@ func (r *LbResource) Configure(_ context.Context, req resource.ConfigureRequest,
 	r.c = c
 }
 
-// ConfigValidators enforces ExactlyOneOf vm_ids / node_pool_id inside backend_group.
+// ConfigValidators enforces ExactlyOneOf vm_ids / node_pool_id / asg_id inside backend_group.
 // SingleNestedAttribute fields can't host that validator on themselves directly, so
 // it lives at the resource level with explicit path expressions.
 func (r *LbResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
@@ -339,21 +364,27 @@ func (r *LbResource) ConfigValidators(_ context.Context) []resource.ConfigValida
 		resourcevalidator.ExactlyOneOf(
 			path.MatchRoot("backend_group").AtName("vm_ids"),
 			path.MatchRoot("backend_group").AtName("node_pool_id"),
+			path.MatchRoot("backend_group").AtName("asg_id"),
 		),
 	}
 }
 
-// ModifyPlan handles two concerns:
+// ModifyPlan handles three concerns:
 //   - CCM description: the panel owns the description of CCM (node pool) load
 //     balancers — it hard-codes "CCM: <name>" at create time and ignores
 //     caller-supplied values. Reject a user-set description for CCM balancers on
 //     both create and update so the constraint surfaces at plan time rather than
 //     silently. (Description is Computed, so omitting it in HCL is valid; the
 //     panel value reads back into state.)
-//   - Update: mode-switches (vm_ids <-> node_pool_id) mark backend_group as
-//     requires-replace. Same-mode content changes pass through to Update.
+//   - Update: mode-switches (vm_ids or asg_id <-> node_pool_id) mark backend_group as
+//     requires-replace. Changes of VMs and auto scaling groups pass through to Update.
+//   - Update: backends that the configuration cannot describe (backend_selector_drift) are
+//     planned to be gone — unless ignore_changes keeps a block that names no single backend,
+//     from which nothing can be sent. Update refuses a change of such a load balancer; this
+//     method does not, as it is asked about destroys and replacements too.
+//   - Update: a status other than SUCCESS is not promised for the change (planUpdateStatus).
 //
-// Only description and backend_group matter here, so they are read on their own: decoding
+// Only the attributes these concerns need are read, each on its own: decoding
 // the whole model fails when backend_group (or port) is unknown as a whole — a conditional
 // on a value known only after apply — which the pointer and slice fields cannot hold. A
 // backend_group like that says nothing about the mode yet, so it is waited out. (A mode or
@@ -396,9 +427,70 @@ func (r *LbResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 	}
 	stateHasVMs, stateHasPool := backendMode(stateGroup)
 	planHasVMs, planHasPool := backendMode(planGroup)
-	if detectModeSwitch(stateHasVMs, stateHasPool, planHasVMs, planHasPool) {
-		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("backend_group"))
+	replace := detectModeSwitch(stateHasVMs, stateHasPool, planHasVMs, planHasPool)
+	if !replace && planHasVMs && !planGroup.ASGID.IsNull() {
+		// An imported node pool balancer has no node_pool_id in the state: its source tells.
+		var source types.String
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("source"), &source)...)
+		replace = source.ValueString() == client.LbSourceCCM
 	}
+	if replace {
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("backend_group"))
+		return
+	}
+
+	var drift types.Bool
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("backend_selector_drift"), &drift)...)
+	// A block that names no single backend keeps the drift: it has nothing to remove it with, and by
+	// itself plans nothing, so only the refresh warns.
+	if drift.ValueBool() && !keptUndescribed(stateGroup, planGroup) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("backend_selector_drift"), false)...)
+	}
+	// A state written before the attribute existed has none. A change of the recorded settings alone,
+	// planned from it without a refresh, leaves it so: left unknown, it would configure the balancer.
+	if drift.IsNull() {
+		plan := resp.Plan
+		resp.Diagnostics.Append(plan.SetAttribute(ctx, path.Root("backend_selector_drift"), drift)...)
+		if onlyRecordedSettingsChange(req.State.Raw, plan.Raw) {
+			resp.Plan = plan
+		}
+	}
+	// After the drift: what it leaves in the plan counts for the status too.
+	planUpdateStatus(ctx, req.State, resp)
+}
+
+// planUpdateStatus leaves the status of a change in place to be known after apply when the state has
+// another one than SUCCESS, which is what an apply waits for. A plan that changes nothing, or only
+// what the running load balancer does not have, keeps it: nothing is sent for it.
+func planUpdateStatus(ctx context.Context, state tfsdk.State, resp *resource.ModifyPlanResponse) {
+	if onlyRecordedSettingsChange(state.Raw, resp.Plan.Raw) {
+		return
+	}
+	var status types.String
+	resp.Diagnostics.Append(state.GetAttribute(ctx, path.Root("status"), &status)...)
+	if status.ValueString() == "" || status.ValueString() == client.LbStatusSuccess {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("status"), types.StringUnknown())...)
+}
+
+// keptUndescribed says that the plan keeps the backend_group of the state, as ignore_changes makes
+// it, although that block does not name a single backend.
+func keptUndescribed(state, plan *LbBackendGroupModel) bool {
+	return state != nil && plan != nil && plan.VMIDs.Equal(state.VMIDs) &&
+		plan.NodePoolID.Equal(state.NodePoolID) && plan.ASGID.Equal(state.ASGID) && !namesOneBackend(plan)
+}
+
+// namesOneBackend says whether the block names exactly one of vm_ids, node_pool_id and asg_id. A
+// configuration cannot do otherwise: the validators refuse it.
+func namesOneBackend(group *LbBackendGroupModel) bool {
+	named := 0
+	for _, v := range []attr.Value{group.VMIDs, group.NodePoolID, group.ASGID} {
+		if !v.IsNull() {
+			named++
+		}
+	}
+	return named == 1
 }
 
 // attributeReader is what tfsdk.Config, tfsdk.Plan and tfsdk.State share.
@@ -456,9 +548,9 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 			resp.Diagnostics.AddError("Invalid port configuration", perr.Error())
 			return
 		}
-		backends, berr := vmIDsToWire(ctx, plan.BackendGroup.VMIDs)
+		backends, berr := frontendBackendsToWire(ctx, plan.BackendGroup)
 		if berr != nil {
-			resp.Diagnostics.AddError("Invalid backend_group.vm_ids", berr.Error())
+			resp.Diagnostics.AddError("Invalid backend_group", berr.Error())
 			return
 		}
 		wire := client.LoadBalancerRequest{
@@ -526,7 +618,7 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 		})
 
 	default:
-		resp.Diagnostics.AddError("Internal error", "backend_group has neither vm_ids nor node_pool_id (validator should have caught this)")
+		resp.Diagnostics.AddError("Internal error", "backend_group has none of vm_ids, asg_id and node_pool_id (validator should have caught this)")
 		return
 	}
 
@@ -538,7 +630,12 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 			)
 			return
 		}
-		resp.Diagnostics.AddError("Unable to create load balancer", client.LBErrorDetail(err))
+		detail := client.LBErrorDetail(err)
+		if backendGroupUsesASG(plan.BackendGroup) && client.IsAPIError(err, 748) {
+			// A panel without auto scaling group backends takes the entry for a VM it cannot find.
+			detail = "api error [748]: the panel does not support an auto scaling group as a load balancer backend. Upgrade the panel."
+		}
+		resp.Diagnostics.AddError("Unable to create load balancer", detail)
 		return
 	}
 
@@ -549,7 +646,15 @@ func (r *LbResource) Create(ctx context.Context, req resource.CreateRequest, res
 	}
 
 	wantProxy := plan.ProxyProtocol.ValueBool()
+	wantGroup := plan.BackendGroup
 	r.applyServerState(&plan, resultLB, region, projectTag)
+	if waitErr == nil && hasVMs && backendsDiffer(wantGroup, backendGroupUsesASG(wantGroup), &plan, resultLB) {
+		// A warning for the reason given below: the next refresh reads what the panel holds.
+		plan.BackendGroup = wantGroup
+		resp.Diagnostics.AddWarning("Load balancer backends differ from the configuration",
+			fmt.Sprintf("Load balancer %d was created, but in the panel it has %s. terraform plan shows the difference.",
+				resultLB.ID, describeBackends(resultLB)))
+	}
 	if wantProxy && resultLB != nil && resultLB.ProxyProtocol == nil {
 		// An error would taint the load balancer, and every apply would build it again only to
 		// fail the same way. It is kept as planned; the next refresh reads it back as off, and the
@@ -607,6 +712,18 @@ func (r *LbResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		projectTag = r.c.ProjectTag
 	}
 	r.applyServerState(&data, lb, region, projectTag)
+	if data.BackendSelectorDrift.ValueBool() {
+		next := "the next apply keeps only the backend set in the configuration. With lifecycle ignore_changes on " +
+			"backend_group an apply may change nothing: then remove the extra backends in the panel, or remove " +
+			"backend_group from ignore_changes."
+		if lb.BackendSelectorContract != client.LbBackendSelectorContractReplace {
+			next = "this panel does not confirm that it can replace the backends, so terraform apply cannot change " +
+				"this load balancer: upgrade the panel, or, to keep using backend_group.vm_ids, detach the group in the panel."
+		}
+		resp.Diagnostics.AddWarning("Load balancer has backends added outside Terraform",
+			fmt.Sprintf("In the panel, load balancer %d has %s. The configuration cannot describe all of these: %s",
+				lb.ID, describeBackends(lb), next))
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -654,17 +771,50 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		Ports:       ports,
 	}
 
+	var frontend bool    // a load balancer of VMs or of an auto scaling group
+	var asgInvolved bool // the state, the plan or the panel has an auto scaling group
 	switch source {
 	// Empty source = a legacy LB imported before source dispatch existed; route it
 	// through the frontend configure path (mirroring Delete), so an imported pre-source
 	// LB stays updatable instead of hard-failing into destroy/recreate.
 	case client.LbSourceFrontend, "":
-		backends, berr := vmIDsToWire(ctx, plan.BackendGroup.VMIDs)
+		// A planned block that names no single backend is one that ignore_changes took, in whole or in
+		// part, from the state. Nothing is guessed from it.
+		if plan.BackendGroup != nil && !namesOneBackend(plan.BackendGroup) {
+			resp.Diagnostics.AddAttributeError(path.Root("backend_group"), "backend_group does not describe the backends in the panel",
+				"lifecycle ignore_changes keeps values of the state in backend_group, so that it does not name exactly one of "+
+					"vm_ids, asg_id and node_pool_id: the panel has backends on this load balancer that the configuration "+
+					"does not describe. Nothing was changed. Remove backend_group from ignore_changes and set exactly one "+
+					"of the three, then run terraform apply again.")
+			return
+		}
+		// Groups may have been attached in the panel since the last refresh.
+		current, err := r.c.GetLoadBalancer(ctx, id, opts)
+		if err != nil {
+			resp.Diagnostics.AddError("Unable to update load balancer",
+				client.LBErrorDetail(err)+"\n\nThe load balancer was not changed.")
+			return
+		}
+		frontend = true
+		asgInvolved = backendGroupUsesASG(state.BackendGroup) || backendGroupUsesASG(plan.BackendGroup) ||
+			len(attachedASGs(current)) > 0
+		confirmed := current.BackendSelectorContract == client.LbBackendSelectorContractReplace
+		if asgInvolved && !confirmed {
+			resp.Diagnostics.AddError("The panel did not confirm backend replacement",
+				"The load balancer was not changed. A load balancer with an auto scaling group is updated together "+
+					"with its complete set of backends, and this panel does not report that it can replace them. "+
+					"Upgrade the panel, then run terraform apply again.")
+			return
+		}
+		backends, berr := frontendBackendsToWire(ctx, plan.BackendGroup)
 		if berr != nil {
-			resp.Diagnostics.AddError("Invalid backend_group.vm_ids", berr.Error())
+			resp.Diagnostics.AddError("Invalid backend_group", berr.Error())
 			return
 		}
 		wire.Backends = backends
+		// Without it the groups that the request does not name stay attached. A balancer that has none
+		// is not asked for it: the panel then checks the VMs more strictly.
+		wire.ReplaceBackendSelectors = confirmed && (asgInvolved || len(current.BackendGroups) > 0)
 		if !plan.ProxyProtocol.IsUnknown() && !plan.ProxyProtocol.Equal(state.ProxyProtocol) {
 			proxy := plan.ProxyProtocol.ValueBool()
 			wire.ProxyProtocol = &proxy
@@ -721,7 +871,13 @@ func (r *LbResource) Update(ctx context.Context, req resource.UpdateRequest, res
 			projectTag = r.c.ProjectTag
 		}
 		wantProxy := wire.ProxyProtocol != nil && *wire.ProxyProtocol
+		wantGroup := plan.BackendGroup
 		r.applyServerState(&plan, resultLB, region, projectTag)
+		if waitErr == nil && frontend && backendsDiffer(wantGroup, asgInvolved, &plan, resultLB) {
+			resp.Diagnostics.AddError("Load balancer backends differ from the plan after update",
+				fmt.Sprintf("In the panel, load balancer %d has %s. The state holds what the panel reports: "+
+					"terraform plan shows the difference.", id, describeBackends(resultLB)))
+		}
 		requireProxySupport(wantProxy, resultLB, &resp.Diagnostics)
 		// Preserve prior date_created — panel-main's configure endpoint resets it
 		// to now() (LoadBalancerCoreService.java:840), which would otherwise fail
@@ -909,13 +1065,16 @@ func (r *LbResource) applyServerState(m *LbResourceModel, lb *client.LoadBalance
 		m.KeepPublicIPOnDestroy = types.BoolValue(false)
 	}
 
-	// Backend group: FRONTEND populates vm_ids; CCM preserves the existing
+	// Backend group: FRONTEND populates asg_id or vm_ids; CCM preserves the existing
 	// node_pool_id from state (the server does not surface it).
+	m.BackendSelectorDrift = types.BoolValue(lb.Source != client.LbSourceCCM && selectorDrift(lb))
 	switch lb.Source {
 	case client.LbSourceFrontend:
-		m.BackendGroup = &LbBackendGroupModel{
-			VMIDs:      vmIDsFromServer(lb.Backends),
-			NodePoolID: types.Int64Null(),
+		m.BackendGroup = frontendBackendGroup(m.BackendGroup, lb)
+	case "":
+		// A record from before source existed is left as it is, unless an auto scaling group is in play.
+		if backendGroupUsesASG(m.BackendGroup) || len(attachedASGs(lb)) > 0 {
+			m.BackendGroup = frontendBackendGroup(m.BackendGroup, lb)
 		}
 	case client.LbSourceCCM:
 		nodePool := types.Int64Null()
@@ -925,10 +1084,113 @@ func (r *LbResource) applyServerState(m *LbResourceModel, lb *client.LoadBalance
 		m.BackendGroup = &LbBackendGroupModel{
 			VMIDs:      types.SetNull(types.StringType),
 			NodePoolID: nodePool,
+			ASGID:      types.Int64Null(),
 		}
 	default:
 		// Unknown source — leave backend_group untouched.
 	}
+}
+
+// frontendBackendGroup is backend_group of a VM or auto scaling group load balancer as the panel
+// reports it. before is the block of the plan on create and update, of the state on read.
+func frontendBackendGroup(before *LbBackendGroupModel, lb *client.LoadBalancer) *LbBackendGroupModel {
+	group := &LbBackendGroupModel{VMIDs: types.SetNull(types.StringType), NodePoolID: types.Int64Null(), ASGID: types.Int64Null()}
+	switch {
+	case lb.BackendGroups == nil && backendGroupUsesASG(before):
+		// The panel does not report groups, so nothing says that this one is gone.
+		group.ASGID = before.ASGID
+	case !goesByGroups(lb):
+		group.VMIDs = vmIDsFromServer(lb.Backends)
+	default:
+		// The group the configuration has, when it is attached; else the first one.
+		if asgs := attachedASGs(lb); len(asgs) > 0 {
+			group.ASGID = types.Int64Value(asgs[0])
+			if backendGroupUsesASG(before) && slices.Contains(asgs, before.ASGID.ValueInt64()) {
+				group.ASGID = before.ASGID
+			}
+		}
+		if own := slices.DeleteFunc(slices.Clone(lb.Backends), func(b client.LbBackend) bool { return !namedByItself(b) }); len(own) > 0 {
+			group.VMIDs = vmIDsFromServer(own)
+		}
+	}
+	return group
+}
+
+// goesByGroups says whether the groups of the answer decide how it is read: it has some, and the
+// panel confirms that it replaces the backends or one of them is an auto scaling group. A node pool
+// on a panel that cannot detach it is read as if there were no groups.
+func goesByGroups(lb *client.LoadBalancer) bool {
+	return len(lb.BackendGroups) > 0 &&
+		(lb.BackendSelectorContract == client.LbBackendSelectorContractReplace || len(attachedASGs(lb)) > 0)
+}
+
+// attachedASGs is the ids of the auto scaling groups of the load balancer, in the panel's order.
+func attachedASGs(lb *client.LoadBalancer) []int64 {
+	var ids []int64
+	for _, g := range lb.BackendGroups {
+		if g.ASGID > 0 {
+			ids = append(ids, g.ASGID)
+		}
+	}
+	return ids
+}
+
+// namedByItself says that the panel reports the backend as a VM of its own, not as a group member.
+func namedByItself(b client.LbBackend) bool {
+	return b.ManagedByGroup != nil && !*b.ManagedByGroup
+}
+
+// selectorDrift says that a VM or auto scaling group load balancer has more in the panel than a
+// configuration can name: more than one group, VMs next to a group, or a node pool.
+func selectorDrift(lb *client.LoadBalancer) bool {
+	if !goesByGroups(lb) {
+		return false
+	}
+	kinds := len(lb.BackendGroups)
+	if slices.ContainsFunc(lb.Backends, namedByItself) {
+		kinds++
+	}
+	return kinds > 1 || len(attachedASGs(lb)) < len(lb.BackendGroups) // the others are node pools
+}
+
+// backendsDiffer says that the panel holds other backends than want asked for. m is the model after
+// applyServerState of lb. A panel that does not report groups cannot be checked, and a load balancer
+// with no auto scaling group involved and no group attached is not.
+func backendsDiffer(want *LbBackendGroupModel, asgInvolved bool, m *LbResourceModel, lb *client.LoadBalancer) bool {
+	if lb.BackendGroups == nil || (!asgInvolved && len(lb.BackendGroups) == 0) {
+		return false
+	}
+	got := m.BackendGroup
+	return m.BackendSelectorDrift.ValueBool() || !got.ASGID.Equal(want.ASGID) || !got.VMIDs.Equal(want.VMIDs)
+}
+
+// describeBackends says which groups the load balancer has in the panel and how many VMs are on it
+// one by one.
+func describeBackends(lb *client.LoadBalancer) string {
+	list := func(ids []int64) string {
+		if len(ids) == 0 {
+			return "none"
+		}
+		out := make([]string, len(ids))
+		for i, id := range ids {
+			out[i] = strconv.FormatInt(id, 10)
+		}
+		return strings.Join(out, ", ")
+	}
+	var pools []int64
+	for _, g := range lb.BackendGroups {
+		if g.ASGID <= 0 {
+			pools = append(pools, g.NodePoolID)
+		}
+	}
+	vms := 0
+	for _, b := range lb.Backends {
+		if len(lb.BackendGroups) == 0 || namedByItself(b) {
+			vms++
+		}
+	}
+	return fmt.Sprintf("auto scaling groups: %s; node pools: %s; VMs attached one by one: %d",
+		list(attachedASGs(lb)), list(pools), vms)
 }
 
 // waitForTerminalStatus polls GetLoadBalancer at lbPollInterval until the LB
@@ -1068,6 +1330,26 @@ func vmIDsToWire(ctx context.Context, ids types.Set) ([]client.LbBackendRef, err
 	return out, nil
 }
 
+// backendGroupUsesASG says whether the block names an auto scaling group whose id is known.
+func backendGroupUsesASG(group *LbBackendGroupModel) bool {
+	return group != nil && !group.ASGID.IsNull() && !group.ASGID.IsUnknown()
+}
+
+// frontendBackendsToWire is the backends of a create or configure of a VM or auto scaling group load
+// balancer: the group alone, or each of the VMs.
+func frontendBackendsToWire(ctx context.Context, bg *LbBackendGroupModel) ([]client.LbBackendRef, error) {
+	if bg == nil {
+		return nil, errors.New("backend_group is required")
+	}
+	if !bg.ASGID.IsNull() {
+		if bg.ASGID.IsUnknown() || bg.ASGID.ValueInt64() < 1 || !bg.VMIDs.IsNull() || !bg.NodePoolID.IsNull() {
+			return nil, errors.New("asg_id must be a known positive ID and the only backend selector")
+		}
+		return []client.LbBackendRef{{ASGID: bg.ASGID.ValueInt64()}}, nil
+	}
+	return vmIDsToWire(ctx, bg.VMIDs)
+}
+
 // vmIDsFromServer builds a Set[String] of guids from the server response.
 func vmIDsFromServer(in []client.LbBackend) types.Set {
 	if len(in) == 0 {
@@ -1094,13 +1376,15 @@ const (
 // VMs derive their hostnames from it, so we want a Linux-hostname-shaped value.
 var lbNameRegex = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$`)
 
-// backendMode reports which mode the given backend_group block expresses. A pure
-// helper so ModifyPlan and Create/Update share the same definition.
+// backendMode reports which mode the given backend_group block expresses: VMs or an auto scaling
+// group, which are changed from one to the other in place, or a node pool. A pure helper so
+// ModifyPlan and Create/Update share the same definition.
 func backendMode(bg *LbBackendGroupModel) (hasVMs, hasPool bool) {
 	if bg == nil {
 		return false, false
 	}
-	return modeInUse(bg.VMIDs, bg.NodePoolID), modeInUse(bg.NodePoolID, bg.VMIDs)
+	return modeInUse(bg.VMIDs, bg.NodePoolID) || modeInUse(bg.ASGID, bg.NodePoolID),
+		modeInUse(bg.NodePoolID, bg.VMIDs) && modeInUse(bg.NodePoolID, bg.ASGID)
 }
 
 // modeInUse reports whether the backend mode held in v is in use, given the other mode's
@@ -1170,15 +1454,15 @@ func (r *LbResource) ValidateConfig(ctx context.Context, req resource.ValidateCo
 	if nodePool {
 		if cfg.ProxyProtocol.ValueBool() {
 			resp.Diagnostics.AddAttributeError(path.Root("proxy_protocol"), "Not available for a node pool load balancer",
-				"proxy_protocol applies to load balancers with backend_group.vm_ids only.")
+				"proxy_protocol applies to load balancers with backend_group.vm_ids or backend_group.asg_id only.")
 		}
 		if !cfg.ReservedIPPoolID.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("reserved_ip_pool_id"), "Not available for a node pool load balancer",
-				"reserved_ip_pool_id applies to load balancers with backend_group.vm_ids only.")
+				"reserved_ip_pool_id applies to load balancers with backend_group.vm_ids or backend_group.asg_id only.")
 		}
 		if cfg.KeepPublicIPOnDestroy.ValueBool() {
 			resp.Diagnostics.AddAttributeError(path.Root("keep_public_ip_on_destroy"), "Not available for a node pool load balancer",
-				"keep_public_ip_on_destroy applies to load balancers with backend_group.vm_ids only.")
+				"keep_public_ip_on_destroy applies to load balancers with backend_group.vm_ids or backend_group.asg_id only.")
 		}
 	}
 	if cfg.ProxyProtocol.ValueBool() && !cfg.Protocol.IsUnknown() && !cfg.Protocol.IsNull() && !strings.EqualFold(cfg.Protocol.ValueString(), "TCP") {

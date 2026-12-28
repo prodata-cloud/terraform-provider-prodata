@@ -47,7 +47,9 @@ previous configuration and apply to recover it before deleting or replacing it.
 
 The gateway must be a usable IPv4 address in the selected interface's subnet. The platform refuses
 a change when the VM or its configuration is locked, when another operation is in progress, or when
-there are pending hypervisor configuration changes. HA VMs can be changed once HA has confirmed the
+there are pending hypervisor configuration changes, for example a new SSH key of the VM that has not
+taken effect yet: stop and start the VM first. That includes clearing the gateway when the resource is
+destroyed. `terraform plan` shows a warning about such changes. HA VMs can be changed once HA has confirmed the
 VM is stopped and its requested state is also stopped.
 
 Destroying the resource conditionally clears **only the gateway it last applied or imported**, on

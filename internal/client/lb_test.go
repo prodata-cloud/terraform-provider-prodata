@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -193,6 +194,11 @@ func TestLBErrorDetail(t *testing.T) {
 		{"743 no ip pool", &APIError{StatusCode: 503, Codes: []int{743}, Message: "x"}, "IP pool"},
 		{"744 no compute capacity", &APIError{StatusCode: 503, Codes: []int{744}, Message: "x"}, "compute capacity"},
 		{"747 provisioning failed", &APIError{StatusCode: 502, Codes: []int{747}, Message: "x"}, "could not be provisioned"},
+		{"804 keeps the panel's code and text", &APIError{StatusCode: 404, Codes: []int{804}, Message: "Auto Scaling Group 61 not found."},
+			"api error [804] (http 404): Auto Scaling Group 61 not found."},
+		{"805 keeps the panel's code and text", &APIError{StatusCode: 409, Codes: []int{805},
+			Message: "This group runs on another network — its machines are not reachable from the load balancer."},
+			"api error [805] (http 409): This group runs on another network — its machines are not reachable from the load balancer."},
 		{"627 unhandled falls through to raw", &APIError{StatusCode: 500, Codes: []int{627}, Message: "Unhandled error"}, "627"},
 		{"unknown code falls through", &APIError{StatusCode: 500, Codes: []int{999}, Message: "raw msg"}, "raw msg"},
 		{"non-api error falls through", errors.New("plain"), "plain"},
@@ -202,6 +208,87 @@ func TestLBErrorDetail(t *testing.T) {
 			got := LBErrorDetail(c.err)
 			if !strings.Contains(got, c.wantSubst) {
 				t.Errorf("LBErrorDetail() = %q, want substring %q", got, c.wantSubst)
+			}
+		})
+	}
+}
+
+// A backend entry names one thing, a VM or an auto scaling group, and a request says that its
+// backends are the whole set only when it is asked to.
+func TestLoadBalancerRequest_Backends(t *testing.T) {
+	cases := []struct {
+		name        string
+		backends    []LbBackendRef
+		replace     bool
+		wantEntries []any
+		wantReplace any // nil: the field is not sent
+	}{
+		{"an auto scaling group", []LbBackendRef{{ASGID: 61}}, false, []any{map[string]any{"asgId": float64(61)}}, nil},
+		{"a VM", []LbBackendRef{{UserVmID: "GUID"}}, false, []any{map[string]any{"userVmId": "GUID"}}, nil},
+		{"the whole set", []LbBackendRef{{ASGID: 61}}, true, []any{map[string]any{"asgId": float64(61)}}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			server, capture := newCapturingServer(t, 200, lbGetSuccessBody)
+			defer server.Close()
+
+			_, err := newTestClient(t, server).ConfigureLoadBalancerFrontend(context.Background(), 55, LoadBalancerRequest{
+				Name: "lb", Protocol: "TCP", UserNetID: 1, Backends: c.backends, ReplaceBackendSelectors: c.replace,
+				Ports: []LbPortReq{{BalancerPort: 80, BackendPort: 80}},
+			}, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := capture.body["backends"]; !reflect.DeepEqual(got, any(c.wantEntries)) {
+				t.Errorf("backends = %v, want %v", got, c.wantEntries)
+			}
+			if got := capture.body["replaceBackendSelectors"]; got != c.wantReplace {
+				t.Errorf("replaceBackendSelectors = %v, want %v", got, c.wantReplace)
+			}
+		})
+	}
+}
+
+// What the panel does not report stays apart from what it reports as empty or false.
+func TestGetLoadBalancer_BackendGroups(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name         string
+		fields       string // fields of the load balancer after id
+		wantGroups   []LbBackendGroup
+		wantContract string
+		wantManaged  []*bool
+	}{
+		{"nothing reported", `"backends":[{"userVM":{"guid":"A"}}]`, nil, "", []*bool{nil}},
+		{"null", `"backendGroups":null,"backendSelectorContract":null`, nil, "", nil},
+		{"no groups", `"backendGroups":[],"backendSelectorContract":"replace-v1"`, []LbBackendGroup{}, LbBackendSelectorContractReplace, nil},
+		{"a group and a pool", `"backendGroups":[{"id":1,"kind":"ASG","asgId":61,"nodePoolId":null},` +
+			`{"id":2,"kind":"NODE_POOL","asgId":null,"nodePoolId":5}],` +
+			`"backends":[{"userVM":{"guid":"A"},"managedByGroup":true},{"userVM":{"guid":"B"},"managedByGroup":false}]`,
+			[]LbBackendGroup{{Kind: "ASG", ASGID: 61}, {Kind: "NODE_POOL", NodePoolID: 5}}, "", []*bool{&yes, &no}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			server := newTestServer(200, `{"error":0,"errMessage":null,"data":{"id":1,`+c.fields+`}}`)
+			defer server.Close()
+
+			lb, err := newTestClient(t, server).GetLoadBalancer(context.Background(), 1, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// DeepEqual tells a nil list from an empty one.
+			if !reflect.DeepEqual(lb.BackendGroups, c.wantGroups) {
+				t.Errorf("BackendGroups = %#v, want %#v", lb.BackendGroups, c.wantGroups)
+			}
+			if lb.BackendSelectorContract != c.wantContract {
+				t.Errorf("BackendSelectorContract = %q, want %q", lb.BackendSelectorContract, c.wantContract)
+			}
+			var managed []*bool
+			for _, b := range lb.Backends {
+				managed = append(managed, b.ManagedByGroup)
+			}
+			if !reflect.DeepEqual(managed, c.wantManaged) {
+				t.Errorf("ManagedByGroup = %v, want %v", managed, c.wantManaged)
 			}
 		})
 	}

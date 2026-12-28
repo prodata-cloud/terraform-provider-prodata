@@ -37,6 +37,9 @@ type VmDataSourceModel struct {
 	PublicIP       types.String `tfsdk:"public_ip"`
 	LocalNetworkID types.Int64  `tfsdk:"local_network_id"`
 	Description    types.String `tfsdk:"description"`
+
+	PrimaryInterfaceID types.Int64 `tfsdk:"primary_interface_id"`
+	PublicInterfaceID  types.Int64 `tfsdk:"public_interface_id"`
 }
 
 func NewVmDataSource() datasource.DataSource {
@@ -109,6 +112,19 @@ func (d *VmDataSource) Schema(ctx context.Context, req datasource.SchemaRequest,
 				MarkdownDescription: "Description of the virtual machine.",
 				Computed:            true,
 			},
+			"primary_interface_id": schema.Int64Attribute{
+				MarkdownDescription: "The ID of the VM's main network interface, the one in the network " +
+					"`local_network_id`: the value for `interface_id` of a security group attachment. Null when " +
+					"the VM has no interface in that network or the panel cannot list the VM's interfaces.",
+				Computed: true,
+			},
+			"public_interface_id": schema.Int64Attribute{
+				MarkdownDescription: "The ID of the VM's public interface: the value for `interface_id` of a " +
+					"security group attachment. It may be set while `public_ip` is empty: that is so when the " +
+					"address was attached to the VM in the panel. It is null when the VM has no public interface " +
+					"or the panel does not report the field.",
+				Computed: true,
+			},
 		},
 	}
 }
@@ -180,6 +196,21 @@ func (d *VmDataSource) Read(ctx context.Context, req datasource.ReadRequest, res
 		data.Description = types.StringValue(vm.Description)
 	} else {
 		data.Description = types.StringNull()
+	}
+
+	data.PublicInterfaceID = types.Int64PointerValue(vm.PublicInterfaceID)
+
+	// A list of interfaces that cannot be read does not fail the lookup. A panel without the call is
+	// not worth a warning.
+	data.PrimaryInterfaceID = types.Int64Null()
+	switch id, err := d.client.GetPrimaryInterfaceID(ctx, vm, opts); {
+	case err == nil:
+		data.PrimaryInterfaceID = types.Int64PointerValue(id)
+	case client.IsRouteMissing(err):
+		tflog.Warn(ctx, "The panel cannot list the interfaces of a virtual machine, primary_interface_id is null", map[string]any{"id": vmID})
+	default:
+		resp.Diagnostics.AddWarning("The id of the main network interface is not known",
+			fmt.Sprintf("The interfaces of virtual machine %d could not be listed, so primary_interface_id is null: %v.", vmID, err))
 	}
 
 	tflog.Debug(ctx, "Successfully read virtual machine", map[string]any{

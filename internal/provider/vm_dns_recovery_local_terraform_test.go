@@ -15,6 +15,7 @@ import (
 
 // Exercise Terraform's real taint and state handling against a loopback-only panel.
 func TestVmDNSLocalTerraformCreationRecovery(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("terraform"); err != nil {
 		t.Skip("Terraform CLI is not installed")
 	}
@@ -43,6 +44,8 @@ func TestVmDNSLocalTerraformCreationRecovery(t *testing.T) {
 				return
 			}
 			answer(vm)
+		case r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/v2/vms/7/local-networks":
+			answer([]any{map[string]any{"id": 91, "networkId": 42, "ip": "192.0.2.10", "primary": true}})
 		case r.Method == http.MethodGet && r.URL.Path == "/panel-main/api/v2/vms/7/dns":
 			if failDNS {
 				w.WriteHeader(http.StatusInternalServerError)

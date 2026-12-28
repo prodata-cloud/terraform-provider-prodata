@@ -257,8 +257,7 @@ func (r *VmGatewayResource) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 	if actual.Pending {
-		resp.Diagnostics.AddError("VM gateway has a pending change", "Resolve the pending hypervisor configuration before applying again.")
-		return
+		resp.Diagnostics.AddWarning(pendingSettingsWarning(data.VmID.ValueInt64()))
 	}
 	data.InterfaceID = types.Int64Value(actual.InterfaceID)
 	if actual.Gateway == nil || actual.ReconcileRequired || data.OwnedGateway.IsNull() ||

@@ -171,7 +171,7 @@ func TestAccVm_userData_knownBadWitness(t *testing.T) {
 // TestAccVm_userData_importNoReplace imports a user_data VM (write-only attrs are absent from
 // state after import) and asserts that re-applying with the payload set does NOT replace the
 // VM. user_data has no private baseline after import, so it never forces replacement; the
-// in-place Update comes from adopting password/ssh_public_key (WriteOnceString import path).
+// in-place Update comes from recording password/ssh_public_key in the state.
 func TestAccVm_userData_importNoReplace(t *testing.T) {
 	name := accName()
 	resourceName := "prodata_vm.test"

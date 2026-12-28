@@ -33,6 +33,22 @@ resource "prodata_lb" "metrics" {
   }
 }
 
+resource "prodata_lb" "app" {
+  name       = "app-lb"
+  type       = "external"
+  protocol   = "TCP"
+  network_id = prodata_local_network.app.id
+
+  port = [
+    { port = 443, target_port = 8443 },
+  ]
+
+  # The platform keeps the backends in step with the members of the group.
+  backend_group = {
+    asg_id = prodata_auto_scaling_group.web.id
+  }
+}
+
 resource "prodata_lb" "ingress" {
   name       = "ingress-lb"
   type       = "external"

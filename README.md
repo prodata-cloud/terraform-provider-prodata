@@ -18,6 +18,8 @@ the [Terraform Registry](https://registry.terraform.io/providers/prodata-cloud/p
 - `prodata_local_network_attachment` — an additional network interface of a VM in another local network
 - `prodata_s3_bucket` — S3-compatible object-storage bucket
 - `prodata_lb` — L4 (TCP/UDP) load balancer
+- `prodata_security_group` / `prodata_security_group_attachment` — security groups and their attachment to a network interface of a VM
+- `prodata_local_network_visibility` / `prodata_security_group_visibility` / `prodata_custom_image_visibility` / `prodata_vm_template_visibility` — which projects see a local network, a security group, a custom image or a template made from a VM
 - `prodata_kubernetes_cluster` / `prodata_kubernetes_node_pool` — Managed Kubernetes
 
 **Data sources**
@@ -27,6 +29,7 @@ the [Terraform Registry](https://registry.terraform.io/providers/prodata-cloud/p
 - `prodata_volume` / `prodata_volumes`
 - `prodata_public_ip` / `prodata_public_ips`
 - `prodata_local_network` / `prodata_local_networks`
+- `prodata_security_groups`
 - `prodata_s3_bucket` / `prodata_s3_buckets`
 - `prodata_lb` / `prodata_lbs`
 - `prodata_kubernetes_cluster` / `prodata_kubernetes_node_pool`
