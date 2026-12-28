@@ -271,6 +271,9 @@ func vmConfig() vmValues {
 	}
 }
 
+// replaceable is vmConfig with a password, which the plan of a replacement asks for.
+func replaceable() vmValues { return vmConfig().with("password", vmStr(oldPassword)) }
+
 // vmTimeouts is the timeouts attribute as the config has it.
 func vmTimeouts(t *testing.T, p *vmPlanner, create, update tftypes.Value) tftypes.Value {
 	t.Helper()
@@ -330,17 +333,17 @@ func TestVmPlan_NetworkAndAddress(t *testing.T) {
 			config: vmConfig().with("local_network_id", vmNum(vmNetNew)).with("cpu_cores", vmNum(4)),
 			wantIP: unknownMarker, wantStatus: unknownMarker, warning: moveSummary},
 
-		{name: "address changes, network stays", config: vmConfig().with("private_ip", vmStr("192.168.0.9")),
+		{name: "address changes, network stays", config: replaceable().with("private_ip", vmStr("192.168.0.9")),
 			replace: []string{"private_ip"}, wantIP: "192.168.0.9", wantStatus: "RUNNING", warning: sameNameNotice},
-		{name: "address unknown, network stays", config: vmConfig().with("private_ip", vmUnkS),
+		{name: "address unknown, network stays", config: replaceable().with("private_ip", vmUnkS),
 			replace: []string{"private_ip"}, wantIP: unknownMarker, wantStatus: "RUNNING", warning: sameNameNotice},
 		{name: "address given and the same as in the state", config: vmConfig().with("private_ip", vmStr("192.168.0.5")),
 			wantIP: "192.168.0.5", wantStatus: "RUNNING"},
 
-		{name: "image changes", config: vmConfig().with("image_id", vmNum(4)),
+		{name: "image changes", config: replaceable().with("image_id", vmNum(4)),
 			replace: []string{"image_id"}, wantIP: "192.168.0.5", wantStatus: "RUNNING", warning: sameNameNotice},
 		{name: "image and network change: the VM is replaced, not moved",
-			config:  vmConfig().with("image_id", vmNum(4)).with("local_network_id", vmNum(vmNetNew)),
+			config:  replaceable().with("image_id", vmNum(4)).with("local_network_id", vmNum(vmNetNew)),
 			replace: []string{"image_id"}, wantIP: unknownMarker, wantStatus: "RUNNING", warning: sameNameNotice},
 
 		{name: "stopped in the state, nothing changes", state: stopped, config: vmConfig(), wantIP: "192.168.0.5", wantStatus: "STOPPED"},
@@ -425,7 +428,7 @@ func TestVmPlan_UpdateTimeoutForAMove(t *testing.T) {
 	p := newVMPlanner(t)
 	move := vmConfig().with("local_network_id", vmNum(vmNetNew))
 	resize := vmConfig().with("cpu_cores", vmNum(4))
-	replace := vmConfig().with("image_id", vmNum(4)).with("local_network_id", vmNum(vmNetNew))
+	replace := replaceable().with("image_id", vmNum(4)).with("local_network_id", vmNum(vmNetNew))
 
 	cases := []struct {
 		name    string

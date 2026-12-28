@@ -41,6 +41,7 @@ type sgPanel struct {
 	onStartVM        func(*sgVM)          // runs when Terraform starts a VM, with the lock held
 	refusingMove     map[int64]bool       // VMs whose move the hypervisor refuses, after the check passed
 	held             map[string]sgHold    // request, as in requests -> what it waits for, see handleAfter
+	reboot           string               // the outcome of the reboot for a new password of a running VM, "" for COMPLETED
 
 	lastGroup, lastVM, lastInterface int64
 
@@ -68,6 +69,7 @@ type sgVM struct {
 	publicInterface       int64 // 0 for a VM without a public interface
 	nics                  []sgNIC
 	imageID               int64
+	password, sshKey      string // the last ones changed on the existing VM
 }
 
 type sgNIC struct {
@@ -630,6 +632,10 @@ func (p *sgPanel) serveVMs(w http.ResponseWriter, r *http.Request, parts []strin
 		sgAnswerData(w, nil)
 	case "PUT primary-local-network":
 		p.move(w, r, vm)
+	case "PUT password", "PUT ssh-key":
+		p.changeCredential(w, r, vm)
+	case "GET password":
+		sgAnswerData(w, map[string]any{"reboot": p.rebootOutcome(vm)})
 	default:
 		p.unknown(r)
 		http.NotFound(w, r)
@@ -652,6 +658,41 @@ func (p *sgPanel) createVM(w http.ResponseWriter, r *http.Request) {
 		p.onCreateVM(vm)
 	}
 	sgAnswerData(w, p.vmData(vm))
+}
+
+// changeCredential is the check and the change of the password or the SSH key of a VM. The answer
+// to a new password says how the reboot that applies it ended; this panel never leaves one running.
+func (p *sgPanel) changeCredential(w http.ResponseWriter, r *http.Request, vm *sgVM) {
+	var body map[string]string
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		sgBadRequest(w)
+		return
+	}
+	dryRun := r.URL.Query().Get("dryRun") == "true"
+	if strings.HasSuffix(r.URL.Path, "/ssh-key") {
+		if !dryRun {
+			vm.sshKey = body["sshPublicKey"]
+		}
+		sgAnswerData(w, nil)
+		return
+	}
+	if dryRun {
+		sgAnswerData(w, map[string]any{"reboot": nil})
+		return
+	}
+	vm.password = body["password"]
+	sgAnswerData(w, map[string]any{"reboot": p.rebootOutcome(vm)})
+}
+
+// rebootOutcome is what the panel says of the reboot for a new password of vm. Lock held.
+func (p *sgPanel) rebootOutcome(vm *sgVM) string {
+	switch {
+	case vm.status != "RUNNING":
+		return client.RebootNotRequired
+	case p.reboot != "":
+		return p.reboot
+	}
+	return client.RebootCompleted
 }
 
 // move is the check and the move of the main interface to another network: the interface gets

@@ -258,12 +258,12 @@ func wantsMove(state, plan *VmResourceModel) bool {
 // updateWithMove updates a VM whose main network is to change; forecast is the answer of the panel's
 // check of the move. The move needs the VM stopped, so a running VM goes through
 // restartRunningVMWith and the work is done in its hook, with the VM stopped: cpu and ram, the
-// disk, the move (see runMove). It returns the answer of the panel to the move, and nil when the VM
+// disk, the move, a new SSH key and password (see runMove). It returns the answer of the panel to the move, and nil when the VM
 // was not moved: diags then says why.
-func (r *VmResource) updateWithMove(ctx context.Context, diags *diag.Diagnostics, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, forecast *client.MovedPrimaryLocalNetwork, restartPending *bool) *client.MovedPrimaryLocalNetwork {
+func (r *VmResource) updateWithMove(ctx context.Context, diags *diag.Diagnostics, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, forecast *client.MovedPrimaryLocalNetwork, restartPending *bool, credentials *credentialUpdate) *client.MovedPrimaryLocalNetwork {
 	var work moveOutcome
 	cycle, err := restartRunningVMWith(ctx, r.client, vmID, opts, r.pollInterval(), func(hookCtx context.Context) error {
-		return r.runMove(hookCtx, vmID, state, plan, opts, forecast, &work)
+		return r.runMove(hookCtx, vmID, state, plan, opts, forecast, &work, credentials)
 	})
 
 	switch {
@@ -287,13 +287,17 @@ func (r *VmResource) updateWithMove(ctx context.Context, diags *diag.Diagnostics
 		detail := failed.err.Error()
 		if err != nil {
 			detail += fmt.Sprintf(" The VM could not be started again: %s", err)
-			if managedDNSChanged(state.DNS, plan.DNS) {
+			switch {
+			case managedDNSChanged(state.DNS, plan.DNS):
 				*restartPending = true
+			case credentials.passwordSent:
+				credentials.unapplied.Append(passwordNotRebooted(vmID, fmt.Sprintf("it could not be started again: %v", err))...)
 			}
 		} else {
 			detail += " The VM was started again."
 		}
 		diags.AddError(failed.summary, detail)
+		warnOfGuestAfter(diags, work.moved)
 		return nil
 
 	case cycle.hookRan:
@@ -301,6 +305,10 @@ func (r *VmResource) updateWithMove(ctx context.Context, diags *diag.Diagnostics
 			if managedDNSChanged(state.DNS, plan.DNS) {
 				*restartPending = true
 				diags.AddError("VM updated but not restarted", fmt.Sprintf("Changes were applied, but the VM failed to restart: %s. The next apply will retry the restart.", err))
+				return work.moved
+			}
+			if credentials.passwordSent {
+				credentials.unapplied.Append(passwordNotStarted(vmID, err)...)
 				return work.moved
 			}
 			diags.AddWarning(
@@ -322,12 +330,22 @@ func (r *VmResource) updateWithMove(ctx context.Context, diags *diag.Diagnostics
 
 	// The VM was stopped to begin with: the work is done on it as it is, and it stays stopped, the
 	// way it does for a change of cpu, ram or disk.
-	if err := r.runMove(ctx, vmID, state, plan, opts, forecast, &work); err != nil {
+	if err := r.runMove(ctx, vmID, state, plan, opts, forecast, &work, credentials); err != nil {
 		failed := work.failure(err)
 		diags.AddError(failed.summary, failed.err.Error())
+		warnOfGuestAfter(diags, work.moved)
 		return nil
 	}
 	return work.moved
+}
+
+// warnOfGuestAfter says what a move that was made asks to be set inside the guest when the update
+// fails after it: the next apply moves nothing and would not say it.
+func warnOfGuestAfter(diags *diag.Diagnostics, moved *client.MovedPrimaryLocalNetwork) {
+	if moved != nil && moved.RequiresGuestConfiguration {
+		summary, detail := guestConfigurationWarning(moved)
+		diags.AddWarning(summary, detail)
+	}
 }
 
 // vmSettledAskTime bounds the question that settledMove asks the panel again after a 627 to a move
@@ -348,11 +366,11 @@ func readBackContext(ctx context.Context) (context.Context, context.CancelFunc) 
 	return context.WithTimeout(context.WithoutCancel(ctx), vmReadBackTime)
 }
 
-// runMove does the work on a stopped VM, in order: cpu and ram, the disk, and the move of the
-// network. The first step that fails ends the chain, and out says which; the chain does not start
-// the VM, the cycle around it does.
-func (r *VmResource) runMove(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, forecast *client.MovedPrimaryLocalNetwork, out *moveOutcome) error {
-	if failed := r.updateStopped(ctx, vmID, state, plan, opts); failed != nil {
+// runMove does the work on a stopped VM, in order: cpu and ram, the disk, dns, the move of the
+// network, and a new SSH key and password. The first step that fails ends the chain, and out says
+// which; the chain does not start the VM, the cycle around it does.
+func (r *VmResource) runMove(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, forecast *client.MovedPrimaryLocalNetwork, out *moveOutcome, credentials *credentialUpdate) error {
+	if failed := r.updateStopped(ctx, vmID, state, plan, opts, nil); failed != nil {
 		out.failed = failed
 		return failed
 	}
@@ -364,6 +382,12 @@ func (r *VmResource) runMove(ctx context.Context, vmID int64, state, plan *VmRes
 		return out.failed
 	}
 	out.moved = moved
+	// The panel refuses a change of the network while a key or password is not applied: they go last.
+	if _, failed := r.sendCredentials(ctx, vmID, state, plan, opts, credentials); failed != nil {
+		out.failed = &updateStepError{failed.summary,
+			fmt.Errorf("the other changes of this apply are already made, the move of the network included: %w", failed.err)}
+		return out.failed
+	}
 	return nil
 }
 

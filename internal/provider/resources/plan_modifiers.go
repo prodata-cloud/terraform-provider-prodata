@@ -6,8 +6,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 )
 
-// writeOnceStringModifier is a plan modifier for write-only, create-time attributes
-// like password and ssh_public_key.
+// writeOnceStringModifier is a plan modifier for write-only, create-time attributes,
+// like the SSH public key of a Kubernetes cluster.
 //
 // Behavior:
 //   - Creating (state is null): no special behavior, value flows from config

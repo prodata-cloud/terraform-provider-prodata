@@ -253,19 +253,20 @@ func (r *VmResource) Schema(ctx context.Context, req resource.SchemaRequest, res
 				},
 			},
 			"password": schema.StringAttribute{
-				MarkdownDescription: "The password for the virtual machine. Required when creating. Write-only: not read back from API.",
-				Optional:            true,
-				Sensitive:           true,
-				PlanModifiers: []planmodifier.String{
-					WriteOnceString(),
-				},
+				MarkdownDescription: "The password for the virtual machine. Required when it is created or replaced. Changing it sets " +
+					"the new password on the same virtual machine, which is rebooted if it is running; the virtual " +
+					"machine is not recreated. Never read back from the API; the value is stored in the Terraform " +
+					"state in plain text. See \"Changing the password or SSH key\" below.",
+				Optional:  true,
+				Sensitive: true,
 			},
 			"ssh_public_key": schema.StringAttribute{
-				MarkdownDescription: "SSH public key for authentication (optional). Write-only: not read back from API.",
-				Optional:            true,
-				PlanModifiers: []planmodifier.String{
-					WriteOnceString(),
-				},
+				MarkdownDescription: "SSH public key for authentication (optional). Changing it replaces the key on " +
+					"the same virtual machine without a reboot: the new key takes effect after the next restart. " +
+					"Until then a change of `dns` is refused: restart the virtual machine first. Never read back " +
+					"from the API; the value is stored in the Terraform state in plain text. See \"Changing the " +
+					"password or SSH key\" below.",
+				Optional: true,
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "Description of the virtual machine (optional).",
@@ -275,7 +276,7 @@ func (r *VmResource) Schema(ctx context.Context, req resource.SchemaRequest, res
 				},
 			},
 			"dns": schema.StringAttribute{
-				MarkdownDescription: "One to four IPv4 DNS servers separated by single spaces. If omitted, the platform chooses the DNS at creation and Terraform does not manage it. Changing DNS on a running VM powers it off and starts it again. The configured value is a cloud-init setting and does not prove the guest applied it.",
+				MarkdownDescription: "One to four IPv4 DNS servers separated by single spaces. If omitted, the platform chooses the DNS at creation and Terraform does not manage it. Changing DNS on a running VM powers it off and starts it again. The configured value is a cloud-init setting and does not prove the guest applied it. A change is refused while a changed `ssh_public_key` has not taken effect yet: restart the virtual machine first.",
 				Optional:            true,
 				Validators:          []validator.String{DNSNameservers()},
 			},
@@ -332,8 +333,10 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 		return
 	}
 
-	// Creating — no replacement analysis; Create seeds the user_data baseline.
+	// Creating — no replacement analysis; Create seeds the user_data baseline. A VM that is replaced
+	// by -replace or because it is tainted is planned here too, without a prior state.
 	if req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(requirePassword(planData.Password)...)
 		return
 	}
 
@@ -379,8 +382,8 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 	// Determine whether ANY attribute forces replacement, to warn about the
 	// create_before_destroy + same-name uniqueness constraint. The image/etc. replacements are
 	// driven by their own RequiresReplace plan modifiers; we mirror the readable ones here
-	// (write-only password/ssh are null in state post-import, so are excluded) plus the user_data
-	// signal computed above. A new private_ip replaces the VM only while the network stays: with a
+	// (password and ssh_public_key are changed in place) plus the user_data signal computed above.
+	// A new private_ip replaces the VM only while the network stays: with a
 	// new network it is part of the move (privateIPReplaces is what the attribute's modifier
 	// decides on, too).
 	requiresReplace := userDataReplace ||
@@ -391,6 +394,7 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 		!stateData.Description.Equal(planData.Description) ||
 		(!stateData.PublicIPID.IsNull() && !stateData.PublicIPID.Equal(planData.PublicIPID))
 	if requiresReplace {
+		resp.Diagnostics.Append(requirePassword(planData.Password)...)
 		// Warn that create_before_destroy will fail due to VM name uniqueness constraint.
 		if stateData.Name.Equal(planData.Name) {
 			resp.Diagnostics.AddWarning(
@@ -426,13 +430,33 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 			"If the VM is running, the provider stops it and starts it again after changing DNS. The stop may be an immediate power-off; the guest may require its own DNS configuration. Depending on the image and cloud-init configuration, the changed data may be treated as a new instance, regenerating SSH host keys and rerunning once-per-instance scripts.")
 	}
 
+	password := credentialActionOf(stateData.Password, planData.Password)
+	key := credentialActionOf(stateData.SSHPublicKey, planData.SSHPublicKey)
+
+	// The VM is read once at most, for cpu_cores and ram and for password and ssh_public_key alike; it
+	// stays nil when it cannot be read.
+	var vm *client.Vm
+	vmRead := false
+	readVM := func() *client.Vm {
+		if !vmRead {
+			vmRead = true
+			if read, err := r.readForPlan(ctx, &stateData); err == nil {
+				vm = read
+			}
+		}
+		return vm
+	}
+
 	// A change of cpu_cores or ram stops a running VM unless the panel can increase it on the fly
 	// (resizeWithoutStop, which apply decides by too): the VM is read to know which, and the user is
 	// warned before apply when it is stopped. A VM that cannot be read is planned as before, without
 	// the warning.
+	onTheFly := false
 	if resized(&stateData, &planData) {
-		if vm, err := r.readForPlan(ctx, &stateData); err == nil {
-			if onTheFly, why := resizeWithoutStop(vm, &stateData, &planData); !onTheFly && vm.Status == "RUNNING" {
+		if vm := readVM(); vm != nil {
+			var why string
+			onTheFly, why = resizeWithoutStop(vm, &stateData, &planData)
+			if !onTheFly && vm.Status == "RUNNING" {
 				resp.Diagnostics.AddWarning(resizeStopSummary,
 					fmt.Sprintf("The VM is running, and %s. The provider stops the VM, applies all changes and starts it again. "+
 						"A running VM with CPU and RAM increase without reboot enabled is changed without a stop when cpu_cores and ram "+
@@ -441,18 +465,42 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 		}
 	}
 
+	// What password and ssh_public_key do depends on whether the VM runs, and on whether something
+	// else in the same apply stops it: the change then takes effect when it is started again.
+	// The stop for a move alone may not happen: the VM may turn out to be in the network already.
+	stopsBesidesMove := managedDNSChanged(stateData.DNS, planData.DNS) ||
+		!stateData.DiskSize.Equal(planData.DiskSize) ||
+		!stateData.DiskType.Equal(planData.DiskType) ||
+		resized(&stateData, &planData) && !onTheFly
+	stops := move.moves() || stopsBesidesMove
+	var current *client.Vm
+	if password.changes() || key.changes() && stops {
+		current = readVM()
+	}
+	resp.Diagnostics.Append(credentialWarnings(password, key, current, stops, move.moves() && !stopsBesidesMove)...)
+
 	// Whatever stops and starts the VM leaves its status for apply to say: the plan is made from a
 	// state that may be behind the VM, and a start that fails would otherwise contradict a status
 	// the plan promised. A change of cpu_cores or ram that is to be made on the fly is no
 	// exception: apply decides again on the VM as it is then, which may have been stopped or
-	// started since the plan, and a VM that is stopped stays stopped.
-	if move.moves() ||
-		managedDNSChanged(stateData.DNS, planData.DNS) ||
-		resized(&stateData, &planData) ||
-		!stateData.DiskSize.Equal(planData.DiskSize) ||
-		!stateData.DiskType.Equal(planData.DiskType) {
+	// started since the plan, and a VM that is stopped stays stopped. A new password reboots a
+	// running VM.
+	if stops || resized(&stateData, &planData) || password.changes() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("status"), types.StringUnknown())...)
 	}
+}
+
+// requirePassword fails the plan of a VM that is to be created without a password: Create refuses
+// it, and for a replaced VM that would be after the old one is deleted. A password that is not known
+// yet is left for Create to check.
+func requirePassword(password types.String) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !password.IsUnknown() && password.ValueString() == "" {
+		diags.AddAttributeError(path.Root("password"), "Password Required",
+			"The password attribute is required when a virtual machine is created or replaced. Without it a "+
+				"replaced virtual machine would be deleted with its disks and the new one not created. Set password.")
+	}
+	return diags
 }
 
 // resizeStopSummary is the headline of the plan's warning that a change of cpu_cores or ram stops
@@ -913,6 +961,15 @@ func (r *VmResource) Create(ctx context.Context, req resource.CreateRequest, res
 	})
 }
 
+// pendingSettingsWarning is what a refresh says of settings that wait for a restart of the VM. The
+// panel's mark covers every cloud-init change, a new SSH key included, so it is no reason to fail
+// the refresh: that would block every plan, destroy too. The panel itself refuses a change of the
+// DNS or the gateway until the restart.
+func pendingSettingsWarning(vmID int64) (string, string) {
+	return "The virtual machine has settings that wait for a restart",
+		fmt.Sprintf("VM %d has configuration changes, for example a new SSH key, that take effect after a restart. Until then the platform refuses a change of its DNS or default gateway. To apply them, stop and start the virtual machine; a reboot from inside the guest is not enough.", vmID)
+}
+
 func (r *VmResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var data VmResourceModel
 
@@ -968,8 +1025,7 @@ func (r *VmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 			return
 		}
 		if dns.Pending {
-			resp.Diagnostics.AddError("VM DNS has a pending change", "The hypervisor reports a pending DNS change. Resolve it before applying again.")
-			return
+			resp.Diagnostics.AddWarning(pendingSettingsWarning(vmID))
 		}
 		if dns.Nameserver == nil || dns.ReconcileRequired {
 			data.DNS = types.StringNull()
@@ -1150,6 +1206,12 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 			return
 		}
 	}
+	unsettledMove := forecast != nil && forecast.PendingRecovery
+	unchecked, failed := r.checkCredentials(ctx, vmID, &state, &plan, opts, unsettledMove)
+	if failed != nil {
+		resp.Diagnostics.AddError(failed.summary, failed.err.Error())
+		return
+	}
 
 	// Rename VM if name changed
 	if !state.Name.Equal(plan.Name) {
@@ -1170,6 +1232,19 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 
 	needsUpdate := cpuChanged || ramChanged || diskSizeChanged || diskTypeChanged || dnsChanged
 
+	// A password or SSH key the panel takes is written to the state at once. The error of a password
+	// that is saved but not applied comes last, after the whole state is written.
+	credentials := &credentialUpdate{unchecked: unchecked, accepted: func() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	}}
+	defer func() { resp.Diagnostics.Append(credentials.unapplied...) }()
+	// sendAlone sends them when nothing else stops the VM.
+	sendAlone := func() {
+		if failed := r.changeCredentials(ctx, vmID, &state, &plan, opts, credentials); failed != nil {
+			resp.Diagnostics.AddError(failed.summary, failed.err.Error())
+		}
+	}
+
 	// moved is the panel's answer to a move that was made: the guest may have to be configured.
 	var moved *client.MovedPrimaryLocalNetwork
 	restartPending := false
@@ -1180,7 +1255,7 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 		// (the panel answers changed=false and pendingRecovery=true): whether it has to move is
 		// found out by the move itself, which settles the earlier one first, and it needs the VM
 		// stopped if it goes on.
-		moved = r.updateWithMove(ctx, &resp.Diagnostics, vmID, &state, &plan, opts, forecast, &restartPending)
+		moved = r.updateWithMove(ctx, &resp.Diagnostics, vmID, &state, &plan, opts, forecast, &restartPending, credentials)
 	case forecast != nil:
 		// The interface is in the network already and only the panel's record of it is off: the
 		// record is put right, and the VM is not stopped for that.
@@ -1189,11 +1264,16 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 			resp.Diagnostics.AddError(summary, detail)
 			return
 		}
-		if needsUpdate {
-			resp.Diagnostics.Append(r.updateWithoutMove(ctx, vmID, &state, &plan, opts, &restartPending)...)
+		switch {
+		case needsUpdate:
+			resp.Diagnostics.Append(r.updateWithoutMove(ctx, vmID, &state, &plan, opts, &restartPending, credentials)...)
+		case credentialsDue(&state, &plan):
+			sendAlone()
 		}
 	case needsUpdate:
-		resp.Diagnostics.Append(r.updateWithoutMove(ctx, vmID, &state, &plan, opts, &restartPending)...)
+		resp.Diagnostics.Append(r.updateWithoutMove(ctx, vmID, &state, &plan, opts, &restartPending, credentials)...)
+	case credentialsDue(&state, &plan):
+		sendAlone()
 	}
 	if resp.Diagnostics.HasError() {
 		if restartPending {
@@ -1320,10 +1400,11 @@ func (r *VmResource) primaryInterfaceID(ctx context.Context, diags *diag.Diagnos
 }
 
 // updateWithoutMove changes cpu, ram and disk of a VM whose network stays: a running VM is stopped
-// once for all of it and started once afterwards. The ceiling of the update (timeouts.update), or an
+// once for all of it and started once afterwards, and a new password or SSH key is written in the
+// same stop, for the start to apply. The ceiling of the update (timeouts.update), or an
 // interruption, can end ctx at any step: a VM that the update stopped is started on a context of
 // its own (see reserveContext), however the update ended.
-func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, restartPending *bool) diag.Diagnostics {
+func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, restartPending *bool, credentials *credentialUpdate) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	// A change of cpu and ram alone is made to a running VM without a stop when the panel can (the
@@ -1342,6 +1423,13 @@ func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, p
 			if err := r.updateResources(ctx, vmID, state, plan, opts); err != nil {
 				diags.AddError("Unable to Update VM Resources",
 					fmt.Sprintf("%s. The VM was not stopped.", err))
+				return diags
+			}
+			// The VM runs, so a new password reboots it: that reboot is waited for.
+			if credentialsDue(state, plan) {
+				if failed := r.changeCredentials(ctx, vmID, state, plan, opts, credentials); failed != nil {
+					diags.AddError(failed.summary, failed.err.Error())
+				}
 			}
 			return diags
 		}
@@ -1354,7 +1442,15 @@ func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, p
 		return diags
 	}
 
-	if failed := r.updateStopped(ctx, vmID, state, plan, opts); failed != nil {
+	var send func() *updateStepError
+	if credentialsDue(state, plan) {
+		// The reboot is not waited for: the start of the VM applies the values.
+		send = func() *updateStepError {
+			_, failed := r.sendCredentials(ctx, vmID, state, plan, opts, credentials)
+			return failed
+		}
+	}
+	if failed := r.updateStopped(ctx, vmID, state, plan, opts, send); failed != nil {
 		detail := failed.err.Error()
 		if needsRestart {
 			tflog.Warn(ctx, "VM update failed, attempting to restart VM", map[string]any{"id": vmID, "step": failed.summary})
@@ -1362,8 +1458,11 @@ func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, p
 			defer cancel()
 			if err := r.startUpdatedVM(startCtx, vmID, opts); err != nil {
 				detail += fmt.Sprintf(" The VM could not be started again: %s", err)
-				if managedDNSChanged(state.DNS, plan.DNS) {
+				switch {
+				case managedDNSChanged(state.DNS, plan.DNS):
 					*restartPending = true
+				case credentials.passwordSent:
+					credentials.unapplied.Append(passwordNotRebooted(vmID, fmt.Sprintf("it could not be started again: %v", err))...)
 				}
 			} else {
 				detail += " The VM was started again."
@@ -1378,10 +1477,13 @@ func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, p
 		startCtx, cancel := reserveContext(ctx)
 		defer cancel()
 		if err := r.startAndWait(startCtx, vmID, opts); err != nil {
-			if managedDNSChanged(state.DNS, plan.DNS) {
+			switch {
+			case managedDNSChanged(state.DNS, plan.DNS):
 				*restartPending = true
 				diags.AddError("VM updated but not restarted", fmt.Sprintf("Changes were applied, but the VM failed to restart: %s. The next apply will retry the restart.", err))
-			} else {
+			case credentials.passwordSent:
+				credentials.unapplied.Append(passwordNotStarted(vmID, err)...)
+			default:
 				diags.AddWarning(
 					"VM updated but not restarted",
 					fmt.Sprintf("Changes were applied, but the VM failed to restart: %s", err.Error()),
@@ -1392,22 +1494,43 @@ func (r *VmResource) updateWithoutMove(ctx context.Context, vmID int64, state, p
 	return diags
 }
 
-// updateStopped applies the changes of cpu, ram and disk that the plan asks for to a VM that is
-// stopped, in this order. It does not start the VM, whatever happens.
-func (r *VmResource) updateStopped(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts) *updateStepError {
-	if !state.CPUCores.Equal(plan.CPUCores) || !state.RAM.Equal(plan.RAM) {
-		if err := r.updateResources(ctx, vmID, state, plan, opts); err != nil {
-			return &updateStepError{"Unable to Update VM Resources", err}
+// updateStopped applies the changes of cpu, ram, disk and dns that the plan asks for to a VM that
+// is stopped, in this order. send, when not nil, writes a new SSH key and password, and the order is
+// then dns, the key and password, cpu and ram, the disk: the panel refuses a change of dns while a
+// key or password written before it is not applied. It does not start the VM, whatever happens.
+func (r *VmResource) updateStopped(ctx context.Context, vmID int64, state, plan *VmResourceModel, opts *client.RequestOpts, send func() *updateStepError) *updateStepError {
+	resources := func() *updateStepError {
+		if !state.CPUCores.Equal(plan.CPUCores) || !state.RAM.Equal(plan.RAM) {
+			if err := r.updateResources(ctx, vmID, state, plan, opts); err != nil {
+				return &updateStepError{"Unable to Update VM Resources", err}
+			}
 		}
+		return nil
 	}
-	if !state.DiskSize.Equal(plan.DiskSize) || !state.DiskType.Equal(plan.DiskType) {
-		if err := r.updateDisk(ctx, vmID, state, plan, opts); err != nil {
-			return &updateStepError{"Unable to Update VM Disk", err}
+	disk := func() *updateStepError {
+		if !state.DiskSize.Equal(plan.DiskSize) || !state.DiskType.Equal(plan.DiskType) {
+			if err := r.updateDisk(ctx, vmID, state, plan, opts); err != nil {
+				return &updateStepError{"Unable to Update VM Disk", err}
+			}
 		}
+		return nil
 	}
-	if managedDNSChanged(state.DNS, plan.DNS) {
-		if _, err := r.client.ChangeVmDNS(ctx, vmID, plan.DNS.ValueString(), false, opts); err != nil {
-			return &updateStepError{"Unable to Update VM DNS", err}
+	dns := func() *updateStepError {
+		if managedDNSChanged(state.DNS, plan.DNS) {
+			if _, err := r.client.ChangeVmDNS(ctx, vmID, plan.DNS.ValueString(), false, opts); err != nil {
+				return &updateStepError{"Unable to Update VM DNS", err}
+			}
+		}
+		return nil
+	}
+
+	steps := []func() *updateStepError{resources, disk, dns}
+	if send != nil {
+		steps = []func() *updateStepError{dns, send, resources, disk}
+	}
+	for _, step := range steps {
+		if failed := step(); failed != nil {
+			return failed
 		}
 	}
 	return nil
