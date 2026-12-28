@@ -104,6 +104,7 @@ func lbValue(t *testing.T, r *LbResource, set map[string]tftypes.Value) (tftypes
 	vals["backend_group"] = tftypes.NewValue(bgType, map[string]tftypes.Value{
 		"vm_ids":       tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{nirStr("vm-1")}),
 		"node_pool_id": tftypes.NewValue(tftypes.Number, nil),
+		"asg_id":       tftypes.NewValue(tftypes.Number, nil),
 	})
 	vals["proxy_protocol"] = tftypes.NewValue(tftypes.Bool, false)
 	vals["keep_public_ip_on_destroy"] = tftypes.NewValue(tftypes.Bool, false)
@@ -196,7 +197,8 @@ func TestLbValidateConfig_FrontendOnlySettings(t *testing.T) {
 	}
 	cfg, _ := lbValue(t, r, map[string]tftypes.Value{
 		"backend_group": tftypes.NewValue(bgType, map[string]tftypes.Value{
-			"vm_ids": tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil), "node_pool_id": nirNum(3)}),
+			"vm_ids": tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil), "node_pool_id": nirNum(3),
+			"asg_id": tftypes.NewValue(tftypes.Number, nil)}),
 		"proxy_protocol": tftypes.NewValue(tftypes.Bool, true), "reserved_ip_pool_id": nirNum(31),
 		"keep_public_ip_on_destroy": tftypes.NewValue(tftypes.Bool, true),
 	})
@@ -204,6 +206,25 @@ func TestLbValidateConfig_FrontendOnlySettings(t *testing.T) {
 	r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg}}, &resp)
 	if n := len(resp.Diagnostics.Errors()); n != 3 {
 		t.Errorf("want three errors for a node pool load balancer, got %v", resp.Diagnostics)
+	}
+	for _, d := range resp.Diagnostics.Errors() {
+		if !strings.Contains(d.Detail(), "applies to load balancers with backend_group.vm_ids or backend_group.asg_id only.") {
+			t.Errorf("the refusal must name both kinds of backends: %q", d.Detail())
+		}
+	}
+
+	// An auto scaling group takes all three, as vm_ids does.
+	cfg, _ = lbValue(t, r, map[string]tftypes.Value{
+		"backend_group": tftypes.NewValue(bgType, map[string]tftypes.Value{
+			"vm_ids":       tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil),
+			"node_pool_id": tftypes.NewValue(tftypes.Number, nil), "asg_id": nirNum(61)}),
+		"proxy_protocol": tftypes.NewValue(tftypes.Bool, true), "reserved_ip_pool_id": nirNum(31),
+		"keep_public_ip_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	resp = resource.ValidateConfigResponse{}
+	r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg}}, &resp)
+	if len(resp.Diagnostics) != 0 {
+		t.Errorf("an auto scaling group load balancer must take all three: %v", resp.Diagnostics)
 	}
 }
 
@@ -268,5 +289,17 @@ func TestLbDelete_LeavesAReservedIPReserved(t *testing.T) {
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
 	if resp.Diagnostics.HasError() || p.deleteURI == "" || strings.Contains(p.deleteURI, "keepPublicIp") {
 		t.Fatalf("delete %q: %v", p.deleteURI, resp.Diagnostics)
+	}
+}
+
+// An internal load balancer has no public IP, so it takes no reserved one.
+func TestLbValidateConfig_ReservedIPNeedsAnExternalLoadBalancer(t *testing.T) {
+	r := &LbResource{}
+	_, sr := schemaObjectType(t, r)
+	cfg, _ := lbValue(t, r, map[string]tftypes.Value{"type": nirStr(client.LbTypeInternal), "reserved_ip_pool_id": nirNum(31)})
+	resp := resource.ValidateConfigResponse{}
+	r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg}}, &resp)
+	if errs := resp.Diagnostics.Errors(); len(errs) != 1 || errs[0].Summary() != "Only for an external load balancer" {
+		t.Errorf("want the refusal of reserved_ip_pool_id on an internal load balancer, got %v", resp.Diagnostics)
 	}
 }
