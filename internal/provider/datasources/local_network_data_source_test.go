@@ -157,6 +157,12 @@ func TestLocalNetworkDataSource_ExactlyOneOfIDOrName(t *testing.T) {
 // plus the requests the fake received.
 func readLocalNetwork(t *testing.T, set map[string]tftypes.Value, handler http.HandlerFunc) (datasource.ReadResponse, []*http.Request) {
 	t.Helper()
+	return readLocalNetworkAs(t, "test-project", set, handler)
+}
+
+// readLocalNetworkAs is readLocalNetwork with the project tag of the provider.
+func readLocalNetworkAs(t *testing.T, providerTag string, set map[string]tftypes.Value, handler http.HandlerFunc) (datasource.ReadResponse, []*http.Request) {
+	t.Helper()
 
 	var seen []*http.Request
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +176,7 @@ func readLocalNetwork(t *testing.T, set map[string]tftypes.Value, handler http.H
 		APIKeyID:     "test-key",
 		APISecretKey: "test-secret",
 		Region:       "TEST",
-		ProjectTag:   "test-project",
+		ProjectTag:   providerTag,
 	})
 	if err != nil {
 		t.Fatalf("create client: %v", err)
@@ -345,5 +351,113 @@ func TestLocalNetworkDataSource_ReadRejectsBothIDAndName(t *testing.T) {
 	}
 	if len(seen) != 0 {
 		t.Errorf("no API call may be made for a conflicting config, got %d", len(seen))
+	}
+}
+
+// Seen from beta-102: its own networks, and those of other projects that are shown to it.
+const sharedNetworksListJSON = `{"success":true,"data":[` +
+	`{"id":5,"name":"both","cidr":"10.0.5.0/24","gateway":"10.0.5.1","projectId":102,"projectTag":"beta-102"},` +
+	`{"id":6,"name":"twice","cidr":"10.0.6.0/24","gateway":"10.0.6.1","projectId":102,"projectTag":"beta-102"},` +
+	`{"id":7,"name":"twice","cidr":"10.0.7.0/24","gateway":"10.0.7.1","projectId":102,"projectTag":"beta-102"},` +
+	`{"id":1,"name":"both","cidr":"10.0.1.0/24","gateway":"10.0.1.1","projectId":101,"projectTag":"alpha-101"},` +
+	`{"id":2,"name":"once","cidr":"10.0.2.0/24","gateway":"10.0.2.1","projectId":101,"projectTag":"alpha-101"},` +
+	`{"id":3,"name":"shared-twice","cidr":"10.0.3.0/24","gateway":"10.0.3.1","projectId":101,"projectTag":"alpha-101"},` +
+	`{"id":4,"name":"shared-twice","cidr":"10.0.4.0/24","gateway":"10.0.4.1","projectId":103,"projectTag":"gamma-103"}` +
+	`]}`
+
+func TestLocalNetworkDataSource_ReadByNameAmongSharedNetworks(t *testing.T) {
+	for _, tc := range []struct {
+		name, providerTag, projectTag, lookup string
+		wantID                                int64
+		wantOwner                             string
+	}{
+		{"an own and a shared one, project of the data source", "test-project", "beta-102", "both", 5, "beta-102"},
+		{"an own and a shared one, project of the provider", "beta-102", "", "both", 5, "beta-102"},
+		{"an own and a shared one, asked by the other project", "beta-102", "alpha-101", "both", 1, "alpha-101"},
+		{"one shared", "beta-102", "", "once", 2, "alpha-101"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := map[string]tftypes.Value{"name": tftypes.NewValue(tftypes.String, tc.lookup)}
+			if tc.projectTag != "" {
+				set["project_tag"] = tftypes.NewValue(tftypes.String, tc.projectTag)
+			}
+			resp, _ := readLocalNetworkAs(t, tc.providerTag, set, jsonHandler(sharedNetworksListJSON))
+
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+			}
+			var got LocalNetworkDataSourceModel
+			if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
+				t.Fatalf("read state: %v", diags)
+			}
+			if got.ID.ValueInt64() != tc.wantID || got.OwnerProjectTag.ValueString() != tc.wantOwner {
+				t.Errorf("got id %d of %s, want id %d of %q", got.ID.ValueInt64(), got.OwnerProjectTag, tc.wantID, tc.wantOwner)
+			}
+		})
+	}
+}
+
+func TestLocalNetworkDataSource_ReadByNameAmbiguousAmongSharedNetworks(t *testing.T) {
+	for _, tc := range []struct{ name, lookup, detail string }{
+		{
+			name:   "two own",
+			lookup: "twice",
+			detail: `2 local networks named "twice" exist in this region/project; look the network up by id instead.`,
+		},
+		{
+			name:   "two shared",
+			lookup: "shared-twice",
+			detail: `2 local networks named "shared-twice" are shown to this project by other projects: ` +
+				`id 3 of project "alpha-101", id 4 of project "gamma-103". A shared network cannot be looked up by id: ` +
+				`choose the element in the prodata_local_networks data source instead.`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, _ := readLocalNetworkAs(t, "beta-102",
+				map[string]tftypes.Value{"name": tftypes.NewValue(tftypes.String, tc.lookup)},
+				jsonHandler(sharedNetworksListJSON))
+
+			errs := resp.Diagnostics.Errors()
+			if len(errs) != 1 {
+				t.Fatalf("diagnostics = %v, want one error", resp.Diagnostics)
+			}
+			if errs[0].Summary() != "Ambiguous Local Network Name" || errs[0].Detail() != tc.detail {
+				t.Errorf("error = %q: %q\nwant: %q", errs[0].Summary(), errs[0].Detail(), tc.detail)
+			}
+		})
+	}
+}
+
+// The owner is null when the panel does not name it, and the tag of the answer when it does.
+func TestLocalNetworkDataSource_OwnerProjectTag(t *testing.T) {
+	const unnamed = `{"id":3,"name":"beta","cidr":"10.0.3.0/24","gateway":"10.0.3.1","linked":false}`
+	const named = `{"id":3,"name":"beta","cidr":"10.0.3.0/24","gateway":"10.0.3.1","linked":false,` +
+		`"projectId":102,"projectTag":"beta-102"}`
+	byID := map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.Number, 3)}
+	byName := map[string]tftypes.Value{"name": tftypes.NewValue(tftypes.String, "beta")}
+	for _, tc := range []struct {
+		name string
+		set  map[string]tftypes.Value
+		data string
+		want types.String
+	}{
+		{"by id, not named", byID, unnamed, types.StringNull()},
+		{"by name, not named", byName, "[" + unnamed + "]", types.StringNull()},
+		{"by id, named", byID, named, types.StringValue("beta-102")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, _ := readLocalNetwork(t, tc.set, jsonHandler(`{"success":true,"data":`+tc.data+`}`))
+
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+			}
+			var got LocalNetworkDataSourceModel
+			if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
+				t.Fatalf("read state: %v", diags)
+			}
+			if !got.OwnerProjectTag.Equal(tc.want) {
+				t.Errorf("owner_project_tag = %s, want %s", got.OwnerProjectTag, tc.want)
+			}
+		})
 	}
 }

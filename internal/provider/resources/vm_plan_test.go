@@ -476,7 +476,7 @@ func hasWarning(warnings []string, prefix string) bool {
 	return false
 }
 
-// AC-104: the plan warns that a running VM will be stopped and started when its cpu cannot change on
+// The plan warns that a running VM will be stopped and started when its cpu cannot change on
 // the fly: a decrease, and a VM without the function.
 func TestVmPlan_AC104_WarnsWhenTheChangeStopsTheVM(t *testing.T) {
 	cases := []struct {
@@ -508,7 +508,7 @@ func TestVmPlan_AC104_WarnsWhenTheChangeStopsTheVM(t *testing.T) {
 	}
 }
 
-// AC-105: an increase up to the limit gives no warning. The status is left for apply all the same:
+// An increase up to the limit gives no warning. The status is left for apply all the same:
 // apply decides again on the VM as it is then.
 func TestVmPlan_AC105_NoWarningForAnIncreaseWithinTheLimit(t *testing.T) {
 	c, m := newMovePanel(t, "RUNNING")

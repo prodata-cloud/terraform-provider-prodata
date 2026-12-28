@@ -49,6 +49,9 @@ type Client struct {
 	ProjectTag   string
 	httpClient   *http.Client
 	limiter      *rateLimiter // nil = no client-side rate limiting
+
+	visibilityMu sync.Mutex
+	visibility   map[visibilityObject]*visibilityState
 }
 
 type Config struct {
@@ -374,6 +377,12 @@ type Image struct {
 	Name     string `json:"name"`
 	Slug     string `json:"slug"`
 	IsCustom bool   `json:"isCustom"`
+
+	// Set by the list of images on a template made from a VM and shown to the project of the request:
+	// the ID its visibility is managed by, its name and the tag of its owner project.
+	VmTemplateID    int64  `json:"vmUserTemplateId"`
+	VmTemplateName  string `json:"vmUserTemplateName"`
+	OwnerProjectTag string `json:"projectTag"`
 }
 
 type ImageQuery struct {
@@ -532,6 +541,20 @@ type LocalNetwork struct {
 	CIDR    string `json:"cidr"`
 	Gateway string `json:"gateway"`
 	Linked  bool   `json:"linked"`
+	// ProjectID and ProjectTag name the project the network belongs to: not the asking one when the
+	// network is shown to it by another project. A panel that does not name the owner leaves both empty.
+	ProjectID  int64  `json:"projectId"`
+	ProjectTag string `json:"projectTag"`
+}
+
+// OwnedBy reports whether the network belongs to the project of projectTag. Only the numbers of the
+// projects are compared, as the panel does. A network whose owner is not named counts as owned.
+func (n LocalNetwork) OwnedBy(projectTag string) bool {
+	if n.ProjectID == 0 {
+		return true
+	}
+	id, ok := ProjectNumber(projectTag)
+	return ok && id == n.ProjectID
 }
 
 func (c *Client) GetLocalNetworks(ctx context.Context, opts *RequestOpts) ([]LocalNetwork, error) {
@@ -735,22 +758,25 @@ func (c *Client) DeletePublicIP(ctx context.Context, id int64, opts *RequestOpts
 
 // Vm represents a virtual machine.
 type Vm struct {
-	ID             int64  `json:"id"`
-	Guid           string `json:"guid"`
-	Name           string `json:"name"`
-	Status         string `json:"status"`
-	CPUCores       int64  `json:"cpuCores"`
-	RAM            int64  `json:"ram"`
-	DiskSize       int64  `json:"diskSize"`
-	DiskType       string `json:"diskType"`
-	PrivateIP      string `json:"privateIp"`
-	PublicIP       string `json:"publicIp"`
-	PublicIPID     int64  `json:"publicIpId"`
-	LocalNetworkID int64  `json:"localNetworkId"`
-	ImageID        int64  `json:"imageId"`
-	ImageName      string `json:"imageName"`
-	ImageSlug      string `json:"imageSlug"`
-	Description    string `json:"description"`
+	ID         int64  `json:"id"`
+	Guid       string `json:"guid"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	CPUCores   int64  `json:"cpuCores"`
+	RAM        int64  `json:"ram"`
+	DiskSize   int64  `json:"diskSize"`
+	DiskType   string `json:"diskType"`
+	PrivateIP  string `json:"privateIp"`
+	PublicIP   string `json:"publicIp"`
+	PublicIPID int64  `json:"publicIpId"`
+	// PublicInterfaceID is nil for a VM without a public interface, and from a panel that does not
+	// report the field.
+	PublicInterfaceID *int64 `json:"publicInterfaceId,omitempty"`
+	LocalNetworkID    int64  `json:"localNetworkId"`
+	ImageID           int64  `json:"imageId"`
+	ImageName         string `json:"imageName"`
+	ImageSlug         string `json:"imageSlug"`
+	Description       string `json:"description"`
 
 	// HotplugEnabled says whether cpu and ram of the VM can be increased while it runs, up to
 	// HotplugCpuLimit cores and HotplugRamLimit GB. All three are nil from a panel that does not

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"terraform-provider-prodata/internal/client"
+	"terraform-provider-prodata/internal/tfutil"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -32,6 +33,10 @@ type ImageModel struct {
 	Name     types.String `tfsdk:"name"`
 	Slug     types.String `tfsdk:"slug"`
 	IsCustom types.Bool   `tfsdk:"is_custom"`
+
+	VmTemplateID    types.Int64  `tfsdk:"vm_template_id"`
+	VmTemplateName  types.String `tfsdk:"vm_template_name"`
+	OwnerProjectTag types.String `tfsdk:"owner_project_tag"`
 }
 
 func NewImagesDataSource() datasource.DataSource {
@@ -44,7 +49,7 @@ func (d *ImagesDataSource) Metadata(ctx context.Context, req datasource.Metadata
 
 func (d *ImagesDataSource) Schema(ctx context.Context, req datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "List all available ProData images (OS templates and custom images).",
+		MarkdownDescription: "List all available ProData images (OS templates, custom images and templates made from a VM).",
 
 		Attributes: map[string]schema.Attribute{
 			"region": schema.StringAttribute{
@@ -65,7 +70,7 @@ func (d *ImagesDataSource) Schema(ctx context.Context, req datasource.SchemaRequ
 							Computed:            true,
 						},
 						"name": schema.StringAttribute{
-							MarkdownDescription: "The name of the image.",
+							MarkdownDescription: "The name of the image. Empty for a template made from a VM: see `vm_template_name`.",
 							Computed:            true,
 						},
 						"slug": schema.StringAttribute{
@@ -73,7 +78,21 @@ func (d *ImagesDataSource) Schema(ctx context.Context, req datasource.SchemaRequ
 							Computed:            true,
 						},
 						"is_custom": schema.BoolAttribute{
-							MarkdownDescription: "Whether this is a custom image (`true`) or OS template (`false`).",
+							MarkdownDescription: "Whether this is a custom image (`true`) or a template (`false`): an OS template or a " +
+								"template made from a VM.",
+							Computed: true,
+						},
+						"vm_template_id": schema.Int64Attribute{
+							MarkdownDescription: "ID of a template made from a VM, for `prodata_vm_template_visibility`; not the `id` " +
+								"of the image. Null for every other image.",
+							Computed: true,
+						},
+						"vm_template_name": schema.StringAttribute{
+							MarkdownDescription: "Name of a template made from a VM. Null for every other image.",
+							Computed:            true,
+						},
+						"owner_project_tag": schema.StringAttribute{
+							MarkdownDescription: "Tag of the project that owns a template made from a VM. Null for every other image.",
 							Computed:            true,
 						},
 					},
@@ -134,6 +153,13 @@ func (d *ImagesDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 			Name:     types.StringValue(img.Name),
 			Slug:     types.StringValue(img.Slug),
 			IsCustom: types.BoolValue(img.IsCustom),
+
+			VmTemplateID:    types.Int64Null(),
+			VmTemplateName:  tfutil.StringOrNull(img.VmTemplateName),
+			OwnerProjectTag: tfutil.StringOrNull(img.OwnerProjectTag),
+		}
+		if img.VmTemplateID != 0 {
+			data.Images[i].VmTemplateID = types.Int64Value(img.VmTemplateID)
 		}
 	}
 

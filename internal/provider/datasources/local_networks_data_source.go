@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"terraform-provider-prodata/internal/client"
+	"terraform-provider-prodata/internal/tfutil"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -33,6 +34,8 @@ type LocalNetworkModel struct {
 	CIDR    types.String `tfsdk:"cidr"`
 	Gateway types.String `tfsdk:"gateway"`
 	Linked  types.Bool   `tfsdk:"linked"`
+
+	OwnerProjectTag types.String `tfsdk:"owner_project_tag"`
 }
 
 func NewLocalNetworksDataSource() datasource.DataSource {
@@ -80,6 +83,11 @@ func (d *LocalNetworksDataSource) Schema(ctx context.Context, req datasource.Sch
 						"linked": schema.BoolAttribute{
 							MarkdownDescription: "Whether the local network is linked to an instance.",
 							Computed:            true,
+						},
+						"owner_project_tag": schema.StringAttribute{
+							MarkdownDescription: "The tag of the project the local network belongs to. It differs from " +
+								"the listed project for a network that another project shows to it. Null if the panel does not report it.",
+							Computed: true,
 						},
 					},
 				},
@@ -140,6 +148,8 @@ func (d *LocalNetworksDataSource) Read(ctx context.Context, req datasource.ReadR
 			CIDR:    types.StringValue(net.CIDR),
 			Gateway: types.StringValue(net.Gateway),
 			Linked:  types.BoolValue(net.Linked),
+
+			OwnerProjectTag: tfutil.StringOrNull(net.ProjectTag),
 		}
 	}
 

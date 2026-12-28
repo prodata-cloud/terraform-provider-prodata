@@ -4,6 +4,28 @@ All notable changes to this provider are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `prodata_security_group`: security groups with their complete ordered ruleset; renames and rule changes are applied in place.
+- `prodata_security_group_attachment`: attaches a security group to one network interface of a VM. The group may be one that another project of the company shows to the VM's project. Both resources need a panel with the security-groups v2 API.
+- `prodata_vm` (resource and data source): `primary_interface_id` and `public_interface_id`, the IDs of the VM's main network interface and of its public interface.
+- `prodata_public_ip_attachment`: `interface_id`, the ID of the public interface the address is attached to.
+- `prodata_security_groups` data source: the security groups of a project and those that other projects of the company show to it, each with its `id`, `name` and `owner_project_tag`, without rules. It needs a panel with the security-groups v2 API; a panel that does not list shown groups returns only the project's own ones.
+- `prodata_local_network` and `prodata_local_networks` data sources: `owner_project_tag`, the tag of the project the network belongs to.
+- `prodata_local_network_visibility`, `prodata_security_group_visibility`, `prodata_custom_image_visibility` and `prodata_vm_template_visibility`: which projects of the company see a local network, a security group, a custom image or a template made from a VM, as a list of project tags or all projects. Creating a resource replaces the visibility already set in the panel, and destroying it leaves the object visible to its owner project only. They need a panel with the visibility methods of API v2; `prodata_vm_template_visibility` needs those of templates made from a VM, which a panel can lack while it has the others.
+- `prodata_images` data source: `vm_template_id`, `vm_template_name` and `owner_project_tag` of the templates made from a VM that are shown to the project. It needs a panel whose API v2 list of images reports these templates; with an older panel the three attributes are null.
+
+### Changed
+
+- `prodata_local_network` and `prodata_local_networks` data sources: with a newer panel they also include the networks that other projects of the company show to the looked-up project. Configurations that pick a network by its position in `local_networks` should select it by name instead. Configurations that go over the whole list (`for_each`, `local_networks[*].id`) now take the shown networks too: keep the project's own ones by `owner_project_tag`, as in the example on the [`prodata_local_networks`](docs/data-sources/local_networks.md) page. A lookup by `name` prefers the project's own network; a shown network cannot be looked up by `id`.
+- `prodata_images` data source: every element of `images` has the three new attributes, so an `output` of the whole list shows a change once after the provider is upgraded.
+
+### Fixed
+
+- `prodata_local_network`: when the name is taken by a network that another project shows to this one, the create fails with an error that names that project, instead of taking the other project's network into the state. A network of the resource's own project with the same name, CIDR and gateway is still taken into the state.
+
 ## [0.33.0] - 2026-12-19
 
 ### Changed

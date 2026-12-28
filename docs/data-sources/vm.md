@@ -40,4 +40,6 @@ data "prodata_vm" "example" {
 - `private_ip` (String) The private IP address of the virtual machine.
 - `public_ip` (String) The public IP address assigned to the virtual machine (if any).
 - `local_network_id` (Number) The ID of the local network the VM is attached to.
+- `primary_interface_id` (Number) The ID of the VM's main network interface, the one in the network `local_network_id`: the value for `interface_id` of `prodata_security_group_attachment`. It is a new one after the VM is moved to another network (`local_network_id` changes). Null when the VM has no interface in that network, when the panel does not have the call that lists the VM's interfaces, or, with a warning, when that list cannot be read.
+- `public_interface_id` (Number) The ID of the VM's public interface: the value for `interface_id` of `prodata_security_group_attachment`. It may be set while `public_ip` is empty: that is so when the address was attached to the VM in the panel. It is null when the VM has no public interface or the panel does not return the field.
 - `description` (String) Description of the virtual machine.

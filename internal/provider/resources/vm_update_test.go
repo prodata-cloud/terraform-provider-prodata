@@ -1300,7 +1300,7 @@ func (h *updateHarness) wantResources(cpu, ram int64) {
 	}
 }
 
-// AC-98: a running VM with the function grows within its limits without a stop and a start, and the
+// A running VM with the function grows within its limits without a stop and a start, and the
 // next plan shows no change.
 func TestVmUpdate_AC98_RunningVMWithHotplugGrowsWithoutAStop(t *testing.T) {
 	h := newHotplugHarness(t, "RUNNING")
@@ -1332,7 +1332,7 @@ func TestVmUpdate_AC98_RunningVMWithHotplugGrowsWithoutAStop(t *testing.T) {
 	}
 }
 
-// AC-99: a rename in the same apply does not need a stop either.
+// A rename in the same apply does not need a stop either.
 func TestVmUpdate_AC99_RenameAndGrowWithoutAStop(t *testing.T) {
 	h := newHotplugHarness(t, "RUNNING")
 
@@ -1347,7 +1347,7 @@ func TestVmUpdate_AC99_RenameAndGrowWithoutAStop(t *testing.T) {
 	}
 }
 
-// AC-100: a change that needs the VM stopped in the same apply makes it one stop and one start for
+// A change that needs the VM stopped in the same apply makes it one stop and one start for
 // all of it.
 func TestVmUpdate_AC100_AnotherChangeThatStopsTheVMStopsItOnce(t *testing.T) {
 	t.Run("disk_size", func(t *testing.T) {
@@ -1391,7 +1391,7 @@ func TestVmUpdate_AC100_AnotherChangeThatStopsTheVMStopsItOnce(t *testing.T) {
 	})
 }
 
-// AC-101: a decrease is not done on the fly: one stop and one start.
+// A decrease is not done on the fly: one stop and one start.
 func TestVmUpdate_AC101_ADecreaseStopsTheVMOnce(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1416,7 +1416,7 @@ func TestVmUpdate_AC101_ADecreaseStopsTheVMOnce(t *testing.T) {
 	}
 }
 
-// AC-102: a VM without the function, and a panel that says nothing of it, are changed as before.
+// A VM without the function, and a panel that says nothing of it, are changed as before.
 func TestVmUpdate_AC102_WithoutTheFunctionTheVMIsStoppedOnce(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -1440,7 +1440,7 @@ func TestVmUpdate_AC102_WithoutTheFunctionTheVMIsStoppedOnce(t *testing.T) {
 	}
 }
 
-// AC-103: a stopped VM is changed and stays stopped.
+// A stopped VM is changed and stays stopped.
 func TestVmUpdate_AC103_AStoppedVMIsResizedAndStaysStopped(t *testing.T) {
 	h := newHotplugHarness(t, "STOPPED")
 
@@ -1455,7 +1455,7 @@ func TestVmUpdate_AC103_AStoppedVMIsResizedAndStaysStopped(t *testing.T) {
 	}
 }
 
-// AC-106: when the panel refuses an increase that needed no stop, apply fails with the panel's text
+// When the panel refuses an increase that needed no stop, apply fails with the panel's text
 // and the VM is not stopped; the change stays in the next plan.
 func TestVmUpdate_AC106_ARefusedIncreaseFailsWithoutAStop(t *testing.T) {
 	h := newHotplugHarness(t, "RUNNING")

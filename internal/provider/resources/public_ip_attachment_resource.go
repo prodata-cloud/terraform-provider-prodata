@@ -43,6 +43,7 @@ type PublicIPAttachmentResourceModel struct {
 	VmID              types.Int64    `tfsdk:"vm_id"`
 	PublicIPID        types.Int64    `tfsdk:"public_ip_id"`
 	PublicIP          types.String   `tfsdk:"public_ip"`
+	InterfaceID       types.Int64    `tfsdk:"interface_id"`
 	Region            types.String   `tfsdk:"region"`
 	ProjectTag        types.String   `tfsdk:"project_tag"`
 	RebootAfterAttach types.Bool     `tfsdk:"reboot_after_attach"`
@@ -82,6 +83,14 @@ func (r *PublicIPAttachmentResource) Schema(ctx context.Context, req resource.Sc
 				Computed:            true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"interface_id": schema.Int64Attribute{
+				MarkdownDescription: "The ID of the VM's public interface, which the public IP is attached to: the " +
+					"value for `interface_id` of a security group attachment. Null when the panel does not report it.",
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"region": schema.StringAttribute{
@@ -176,6 +185,7 @@ func (r *PublicIPAttachmentResource) Create(ctx context.Context, req resource.Cr
 	}
 
 	data.PublicIP = types.StringValue(vm.PublicIP)
+	data.InterfaceID = types.Int64PointerValue(vm.PublicInterfaceID)
 
 	region := data.Region.ValueString()
 	if region == "" {
@@ -305,6 +315,7 @@ func (r *PublicIPAttachmentResource) Read(ctx context.Context, req resource.Read
 	}
 
 	data.PublicIP = types.StringValue(vm.PublicIP)
+	data.InterfaceID = types.Int64PointerValue(vm.PublicInterfaceID)
 
 	tflog.Debug(ctx, "Read public IP attachment", map[string]any{
 		"vm_id":     vmID,

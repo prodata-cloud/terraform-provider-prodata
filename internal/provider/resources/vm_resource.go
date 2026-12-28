@@ -77,6 +77,8 @@ type VmResourceModel struct {
 	PrivateIP              types.String `tfsdk:"private_ip"`
 	PublicIPID             types.Int64  `tfsdk:"public_ip_id"`
 	PublicIP               types.String `tfsdk:"public_ip"`
+	PrimaryInterfaceID     types.Int64  `tfsdk:"primary_interface_id"`
+	PublicInterfaceID      types.Int64  `tfsdk:"public_interface_id"`
 	Password               types.String `tfsdk:"password"`
 	SSHPublicKey           types.String `tfsdk:"ssh_public_key"`
 	Description            types.String `tfsdk:"description"`
@@ -228,6 +230,26 @@ func (r *VmResource) Schema(ctx context.Context, req resource.SchemaRequest, res
 				Computed:            true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"primary_interface_id": schema.Int64Attribute{
+				MarkdownDescription: "The ID of the VM's main network interface, the one in the network " +
+					"`local_network_id`: the value for `interface_id` of a security group attachment. A change " +
+					"of `local_network_id` gives the VM a new interface with a new ID. Null when the VM has no " +
+					"interface in that network or the panel cannot list the VM's interfaces.",
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
+			},
+			"public_interface_id": schema.Int64Attribute{
+				MarkdownDescription: "The ID of the VM's public interface: the value for `interface_id` of a " +
+					"security group attachment. It may be set while `public_ip` and `public_ip_id` are empty: " +
+					"that is so when the address was attached to the VM in the panel. It is null when the VM has " +
+					"no public interface or the panel does not report the field.",
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
 				},
 			},
 			"password": schema.StringAttribute{
@@ -396,6 +418,8 @@ func (r *VmResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 		summary, detail := moveWarning(move)
 		resp.Diagnostics.AddWarning(summary, detail)
 		resp.Diagnostics.Append(checkMoveTimeout(ctx, planData.Timeouts)...)
+		// The interface in the new network is another one, and apply learns its id.
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("primary_interface_id"), types.Int64Unknown())...)
 	}
 	if managedDNSChanged(stateData.DNS, planData.DNS) {
 		resp.Diagnostics.AddWarning("DNS change powers off the virtual machine",
@@ -818,6 +842,14 @@ func (r *VmResource) Create(ctx context.Context, req resource.CreateRequest, res
 		data.ImageSlug = types.StringNull()
 	}
 
+	data.PublicInterfaceID = types.Int64PointerValue(resultVm.PublicInterfaceID)
+	// A VM that did not become ready fails the apply below: its interfaces are not asked for, so that
+	// the error is the only thing said. The next refresh reads the id.
+	data.PrimaryInterfaceID = types.Int64Null()
+	if waitErr == nil {
+		data.PrimaryInterfaceID = r.primaryInterfaceID(ctx, &resp.Diagnostics, resultVm, opts)
+	}
+
 	// Keep plan values for Required+ForceNew attributes (name, cpu_cores, ram,
 	// disk_size, disk_type). The API may temporarily return different values during
 	// provisioning (e.g., template defaults before final config is applied).
@@ -954,6 +986,8 @@ func (r *VmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 	data.DiskSize = types.Int64Value(vm.DiskSize)
 	data.DiskType = types.StringValue(vm.DiskType)
 	data.PrivateIP = types.StringValue(vm.PrivateIP)
+	// The network of the state is the one the primary_interface_id of the state belongs to.
+	previousNetworkID := data.LocalNetworkID
 	data.LocalNetworkID = types.Int64Value(vm.LocalNetworkID)
 
 	// Populate image fields from API (supports import + drift detection)
@@ -975,6 +1009,26 @@ func (r *VmResource) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		data.PublicIP = types.StringValue(vm.PublicIP)
 	} else {
 		data.PublicIP = types.StringNull()
+	}
+	data.PublicInterfaceID = types.Int64PointerValue(vm.PublicInterfaceID)
+
+	// A refresh does not fail on the list of interfaces. It keeps the id it had while the VM is in the
+	// same network: in another one the interface of that id is not the VM's any more. After an import
+	// the state has no network and no id yet.
+	if id, err := r.client.GetPrimaryInterfaceID(ctx, vm, opts); err != nil {
+		outcome := "kept"
+		if !previousNetworkID.Equal(data.LocalNetworkID) {
+			outcome = "null, the VM is in another network"
+			if previousNetworkID.IsNull() {
+				outcome = "null until a read gets the list of interfaces"
+			}
+			data.PrimaryInterfaceID = types.Int64Null()
+		}
+		tflog.Warn(ctx, "Unable to list the interfaces of the virtual machine, primary_interface_id is "+outcome, map[string]any{
+			"id": vmID, "error": err.Error(),
+		})
+	} else {
+		data.PrimaryInterfaceID = types.Int64PointerValue(id)
 	}
 
 	if vm.Description != "" {
@@ -1217,6 +1271,20 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 	} else {
 		plan.PublicIP = types.StringNull()
 	}
+	// The planned id is the one of the state, null included: Update does not change the public
+	// interface, and Terraform refuses another value than the promised one. The answer is taken only
+	// when the plan does not know the id; one that changed outside Terraform is recorded by the next
+	// refresh.
+	if plan.PublicInterfaceID.IsUnknown() {
+		plan.PublicInterfaceID = types.Int64PointerValue(vm.PublicInterfaceID)
+	}
+	switch {
+	case forecast != nil:
+		plan.PrimaryInterfaceID = r.primaryInterfaceID(readCtx, &resp.Diagnostics, vm, opts)
+	case plan.PrimaryInterfaceID.IsUnknown():
+		// The network was not known at plan and is the one the VM is in: the interface is the same.
+		plan.PrimaryInterfaceID = state.PrimaryInterfaceID
+	}
 
 	if vm.Description != "" {
 		plan.Description = types.StringValue(vm.Description)
@@ -1231,6 +1299,24 @@ func (r *VmResource) Update(ctx context.Context, req resource.UpdateRequest, res
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// primaryInterfaceID is the id of the main interface of a VM that was created or moved. A list of
+// interfaces that cannot be read leaves it null and does not fail the apply: the user is warned,
+// unless the panel does not have the call at all. The next refresh reads it again.
+func (r *VmResource) primaryInterfaceID(ctx context.Context, diags *diag.Diagnostics, vm *client.Vm, opts *client.RequestOpts) types.Int64 {
+	id, err := r.client.GetPrimaryInterfaceID(ctx, vm, opts)
+	switch {
+	case err == nil:
+		return types.Int64PointerValue(id)
+	case client.IsRouteMissing(err):
+		tflog.Warn(ctx, "The panel cannot list the interfaces of a virtual machine, primary_interface_id is null", map[string]any{"id": vm.ID})
+	default:
+		diags.AddWarning("The id of the main network interface is not known",
+			fmt.Sprintf("The interfaces of virtual machine %d could not be listed, so primary_interface_id is null: %v. "+
+				"The next refresh reads it again.", vm.ID, err))
+	}
+	return types.Int64Null()
 }
 
 // updateWithoutMove changes cpu, ram and disk of a VM whose network stays: a running VM is stopped

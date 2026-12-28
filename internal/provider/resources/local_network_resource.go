@@ -172,6 +172,18 @@ func (r *LocalNetworkResource) Create(ctx context.Context, req resource.CreateRe
 					fmt.Sprintf("network %q already exists but failed to look it up: %s (original error: %s)", createReq.Name, adoptErr, err))
 				return
 			}
+			// A network of another project that is only shown to this one is never adopted: this
+			// project can neither read it by id nor change or delete it.
+			if !existing.OwnedBy(createReq.ProjectTag) {
+				resp.Diagnostics.AddError(
+					"Local Network Belongs to Another Project",
+					fmt.Sprintf("A local network named %q already exists in project %q, which shows it to this "+
+						"project. Local network names are unique within the company and region: choose a different "+
+						"name, or read the existing network with the prodata_local_network data source. "+
+						"Original error: %s", createReq.Name, existing.ProjectTag, err),
+				)
+				return
+			}
 			// cidr and gateway are Required + RequiresReplace. Adopting a network whose
 			// CIDR/gateway differ from config would write the server's values into state,
 			// so every subsequent plan would force a destroy/recreate (which hits 614
@@ -213,7 +225,8 @@ func (r *LocalNetworkResource) Create(ctx context.Context, req resource.CreateRe
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// findLocalNetworkByName looks up an existing local network by name.
+// findLocalNetworkByName looks up an existing local network by name: the one of the project of
+// projectTag if there is one, otherwise one that another project shows to it.
 func (r *LocalNetworkResource) findLocalNetworkByName(ctx context.Context, name, region, projectTag string) (*client.LocalNetwork, error) {
 	opts := &client.RequestOpts{
 		Region:     region,
@@ -223,10 +236,20 @@ func (r *LocalNetworkResource) findLocalNetworkByName(ctx context.Context, name,
 	if err != nil {
 		return nil, fmt.Errorf("failed to list local networks: %w", err)
 	}
+	var shared *client.LocalNetwork
 	for i := range networks {
-		if networks[i].Name == name {
+		if networks[i].Name != name {
+			continue
+		}
+		if networks[i].OwnedBy(projectTag) {
 			return &networks[i], nil
 		}
+		if shared == nil {
+			shared = &networks[i]
+		}
+	}
+	if shared != nil {
+		return shared, nil
 	}
 	return nil, fmt.Errorf("local network %q not found in list", name)
 }

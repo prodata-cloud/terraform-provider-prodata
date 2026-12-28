@@ -806,3 +806,40 @@ func TestPublicIPAttachmentDefaultCreateTimeIsWhatTheDocsPromise(t *testing.T) {
 		t.Errorf("default create timeout = %v, want 15m: the documentation says so", publicIPAttachmentDefaultCreateTime)
 	}
 }
+
+// interface_id is the publicInterfaceId of the answer to the attach, and after a refresh
+// that of the VM. A panel without the field gives null, without an error or a warning.
+func TestPublicIPAttachmentInterfaceID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		field    bool
+		onAttach int64
+		onRead   int64
+	}{
+		{"the panel reports it", true, 501, 502},
+		{"a panel without the field", false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p := newVMPanel(t, "RUNNING")
+			id := tc.onAttach
+			p.bodyExtra = func(body map[string]any) {
+				if tc.field {
+					body["publicInterfaceId"] = id
+				}
+			}
+			created := pipCreate(t, c, pipCreatePlan(t, "false", ""))
+			if len(created.Diagnostics) != 0 {
+				t.Fatalf("unexpected diagnostics: %v", created.Diagnostics)
+			}
+			wantID(t, created.State, "interface_id", tc.onAttach)
+
+			id = tc.onRead
+			read := &resource.ReadResponse{State: created.State}
+			pipResource(c).Read(context.Background(), resource.ReadRequest{State: created.State}, read)
+			if len(read.Diagnostics) != 0 {
+				t.Fatalf("unexpected diagnostics: %v", read.Diagnostics)
+			}
+			wantID(t, read.State, "interface_id", tc.onRead)
+		})
+	}
+}
